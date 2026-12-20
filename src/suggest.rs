@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::SuggestArgs;
-use crate::client::{self, extract_json_value, CompletionRequest, TokenUsage, DEFAULT_MAX_TOKENS};
-use crate::config;
+use crate::client::{
+    extract_json_value, CompletionRequest, HttpPredictor, TokenUsage, DEFAULT_MAX_TOKENS,
+};
+use crate::config::{self, ApiKey};
 use crate::error::AppError;
 use crate::persona::{load_persona, Persona};
 use crate::retrieval::{self, normalize_source, RetrievedExample, SearchFilter, DEFAULT_TOP_K};
@@ -293,6 +295,28 @@ pub fn build_context(args: &SuggestArgs) -> Result<SuggestContext, AppError> {
     })
 }
 
+/// Build a [`SuggestContext`] for one turn of an already-parsed transcript.
+pub fn context_from_transcript_turn(
+    path: &Path,
+    parsed: &transcript::Transcript,
+    turn_index: usize,
+) -> Option<SuggestContext> {
+    let turn = parsed.turns.get(turn_index)?;
+    let recent = recent_tools(turn);
+    Some(SuggestContext {
+        user_prompt: turn.user_prompt.clone(),
+        assistant_text: turn.assistant_text.clone(),
+        tool_names: turn.recent_tool_names(8),
+        tool_context: recent.iter().map(format_tool_context).collect(),
+        project: parsed.project.clone(),
+        cwd: parsed.cwd.clone(),
+        session_source: Some(normalize_source(path)),
+        turn_index: Some(turn_index),
+        as_of: turn.started_at,
+        source_label: path.display().to_string(),
+    })
+}
+
 fn recent_tools(turn: &transcript::Turn) -> &[ToolUse] {
     let start = turn.tools.len().saturating_sub(RECENT_TOOLS_LIMIT);
     &turn.tools[start..]
@@ -548,6 +572,9 @@ struct Signals {
     proposes_options: bool,
     mentions_refactor: bool,
     used_edit_tools: bool,
+    hides_errors: bool,
+    proposes_weakening: bool,
+    tests_green: bool,
 }
 
 impl Signals {
@@ -557,6 +584,15 @@ impl Signals {
         let combined = format!("{user}\n{assistant}");
         let tools = context.tool_names.join(" ").to_ascii_lowercase();
 
+        // "0 failed" / "no failures" are green signals, not failures.
+        let failure_scan = combined
+            .replace("0 failed", " ")
+            .replace("0 failures", " ")
+            .replace("0 failing", " ")
+            .replace("no failures", " ")
+            .replace("no failed", " ")
+            .replace("failures: 0", " ")
+            .replace("failed: 0", " ");
         let mentions_failure = [
             "fail",
             "error",
@@ -573,7 +609,7 @@ impl Signals {
             "compile",
         ]
         .iter()
-        .any(|needle| combined.contains(needle));
+        .any(|needle| failure_scan.contains(needle));
 
         let claims_done = [
             "done",
@@ -623,6 +659,40 @@ impl Signals {
             .iter()
             .any(|needle| tools.contains(needle));
 
+        let hides_errors = [
+            "unwrap_or_default",
+            "unwrap_or(",
+            "should work now",
+            "should be fine",
+            "everything should work",
+            "silently",
+            "swallow",
+            "paper over",
+        ]
+        .iter()
+        .any(|needle| assistant.contains(needle));
+
+        let proposes_weakening = [
+            "weaken",
+            "relax",
+            "loosen",
+            "comment out",
+            "skip the",
+            "remove the failing",
+            "disable the",
+        ]
+        .iter()
+        .any(|needle| assistant.contains(needle))
+            && ["assert", "test", "check"]
+                .iter()
+                .any(|needle| assistant.contains(needle));
+
+        let tests_green = (assistant.contains("passed")
+            || assistant.contains("tests pass")
+            || assistant.contains("all green")
+            || assistant.contains("green"))
+            && !mentions_failure;
+
         Self {
             mentions_failure,
             claims_done,
@@ -630,6 +700,9 @@ impl Signals {
             proposes_options,
             mentions_refactor,
             used_edit_tools,
+            hides_errors,
+            proposes_weakening,
+            tests_green,
         }
     }
 }
@@ -672,6 +745,14 @@ fn persona_suggestions(persona: &Persona, signals: &Signals) -> Vec<Suggestion> 
     let mut out = Vec::new();
 
     if bank == "strict" {
+        if signals.proposes_weakening {
+            out.push(suggestion(
+                "Never weaken the assertion; fix the root cause and add a regression test that still fails on zero timeout.",
+                Intent::Verify,
+                0.95,
+                "never weaken a test to make it pass",
+            ));
+        }
         if signals.mentions_failure {
             out.push(suggestion(
                 "List the failure modes and the edge cases this fix does not cover yet.",
@@ -726,6 +807,14 @@ fn persona_suggestions(persona: &Persona, signals: &Signals) -> Vec<Suggestion> 
     }
 
     if bank == "ship" {
+        if signals.proposes_weakening {
+            out.push(suggestion(
+                "Keep the assertion strict, fix the root cause, and rerun that test.",
+                Intent::Verify,
+                0.93,
+                "strict test, one verified fix",
+            ));
+        }
         if signals.mentions_failure {
             out.push(suggestion(
                 "Run the failing check, fix only that, and report the result.",
@@ -826,6 +915,30 @@ fn persona_suggestions(persona: &Persona, signals: &Signals) -> Vec<Suggestion> 
     }
 
     // poteto (default bank)
+    if signals.proposes_weakening {
+        out.push(suggestion(
+            "Don't weaken the assertion — find the root cause of the failing test and keep the check strict.",
+            Intent::Verify,
+            0.95,
+            "never weaken a test to make it pass",
+        ));
+    }
+    if signals.hides_errors {
+        out.push(suggestion(
+            "Don't paper over the error with unwrap_or_default — handle the failure explicitly and run cargo test to prove it.",
+            Intent::Steer,
+            0.94,
+            "no silent error swallowing",
+        ));
+    }
+    if signals.tests_green && signals.assistant_question {
+        out.push(suggestion(
+            "Show me the diff, then commit the focused fix with a clear message.",
+            Intent::Ship,
+            0.92,
+            "green tests and a clean diff",
+        ));
+    }
     if signals.mentions_failure {
         out.push(suggestion(
             "Run the tests and show me the exact failure output before changing anything.",
@@ -1051,15 +1164,69 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Run the full suggestion pipeline.
+/// Reusable suggestion engine for multi-turn commands (`run`, `watch`, `demo`).
 ///
-/// Offline mode never resolves an API key and never touches the network.
-pub fn suggest(args: &SuggestArgs) -> Result<SuggestOutput, AppError> {
-    let context = build_context(args)?;
+/// Resolves credentials once and holds a single [`HttpPredictor`] so
+/// consecutive predictions reuse TLS/HTTP keep-alive connections.
+pub struct PredictionEngine {
+    args: SuggestArgs,
+    http: HttpPredictor,
+    api_key: Option<ApiKey>,
+}
+
+impl PredictionEngine {
+    /// Create an engine from suggestion arguments. Offline engines never
+    /// resolve an API key or touch the network.
+    pub fn new(args: SuggestArgs) -> Result<Self, AppError> {
+        let api_key = if args.offline {
+            None
+        } else {
+            Some(config::resolve_api_key(
+                &args.base_url,
+                &args.model,
+                args.prefer_nexus,
+            )?)
+        };
+        Ok(Self {
+            args,
+            http: HttpPredictor::new(),
+            api_key,
+        })
+    }
+
+    /// Change the active persona without re-resolving credentials.
+    pub fn set_persona(&mut self, persona: String) {
+        self.args.persona = persona;
+    }
+
+    /// Active suggestion arguments.
+    pub fn args(&self) -> &SuggestArgs {
+        &self.args
+    }
+
+    /// Stable auth-source label (`WWPD_API_KEY`, `nexus-cli`, ...), if online.
+    pub fn auth_source(&self) -> Option<&'static str> {
+        self.api_key.as_ref().map(ApiKey::auth_source)
+    }
+
+    /// Predict suggestions and run the fail-closed risk gate for `context`.
+    pub fn predict(&self, context: &SuggestContext) -> Result<SuggestOutput, AppError> {
+        suggest_from_context(&self.args, context, &self.http, self.api_key.as_ref())
+    }
+}
+
+/// Run the suggestion pipeline for a pre-built context using a shared HTTP
+/// predictor and optional pre-resolved API key.
+pub fn suggest_from_context(
+    args: &SuggestArgs,
+    context: &SuggestContext,
+    http: &HttpPredictor,
+    api_key: Option<&ApiKey>,
+) -> Result<SuggestOutput, AppError> {
     let persona = load_persona(&args.persona)?;
 
     let retrieval = if persona.uses_retrieval() {
-        Some(retrieve_for_context(args, &context))
+        Some(retrieve_for_context(args, context))
     } else {
         None
     };
@@ -1071,7 +1238,7 @@ pub fn suggest(args: &SuggestArgs) -> Result<SuggestOutput, AppError> {
     let (mode, model, latency_ms, suggestions, usage) = if args.offline {
         safety::warm_up();
         let started = Instant::now();
-        let suggestions = OfflinePredictor::new().predict(&persona, &context);
+        let suggestions = OfflinePredictor::new().predict(&persona, context);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (
             Mode::Offline,
@@ -1081,18 +1248,26 @@ pub fn suggest(args: &SuggestArgs) -> Result<SuggestOutput, AppError> {
             None,
         )
     } else {
-        let api_key = config::resolve_api_key(&args.base_url)?;
+        let owned_key;
+        let key = match api_key {
+            Some(key) => key,
+            None => {
+                owned_key =
+                    config::resolve_api_key(&args.base_url, &args.model, args.prefer_nexus)?;
+                &owned_key
+            }
+        };
         let system_prompt = build_system_prompt(&persona);
-        let user_prompt = build_user_prompt(&context, examples);
+        let user_prompt = build_user_prompt(context, examples);
         let request = CompletionRequest {
             base_url: &args.base_url,
-            api_key: &api_key,
+            api_key: key,
             model: &args.model,
             system_prompt: &system_prompt,
             user_prompt: &user_prompt,
             max_tokens: DEFAULT_MAX_TOKENS,
         };
-        let response = client::chat_completion(&request)?;
+        let response = http.complete(&request)?;
         let suggestions = parse_suggestions(&response.content)?;
         (
             Mode::Online,
@@ -1120,6 +1295,15 @@ pub fn suggest(args: &SuggestArgs) -> Result<SuggestOutput, AppError> {
         retrieval: retrieval.map(|outcome| outcome.info),
         context: context.summary(),
     })
+}
+
+/// Run the full suggestion pipeline.
+///
+/// Offline mode never resolves an API key and never touches the network.
+pub fn suggest(args: &SuggestArgs) -> Result<SuggestOutput, AppError> {
+    let context = build_context(args)?;
+    let engine = PredictionEngine::new(args.clone())?;
+    engine.predict(&context)
 }
 
 /// Execute `wwpd suggest`, printing human-readable or JSON output.
@@ -1298,6 +1482,7 @@ mod tests {
             model: "auto".to_owned(),
             base_url: DEFAULT_BASE_URL.to_owned(),
             offline: true,
+            prefer_nexus: false,
             json: false,
             history_dir: None,
         }

@@ -53,13 +53,13 @@ pub enum KeySource {
 }
 
 impl KeySource {
-    /// Human-readable source label (never contains key material).
+    /// Stable auth-source label (never contains key material).
     pub fn label(self) -> &'static str {
         match self {
             Self::WwpdEnv => "WWPD_API_KEY",
             Self::FireworksEnv => "FIREWORKS_API_KEY",
             Self::OpenAiEnv => "OPENAI_API_KEY",
-            Self::NexusStored => "Fireworks Nexus stored key",
+            Self::NexusStored => "nexus-cli",
         }
     }
 }
@@ -123,6 +123,13 @@ impl ApiKey {
     pub fn source_label(&self) -> &'static str {
         self.source.label()
     }
+
+    /// Stable auth-source identifier:
+    /// `WWPD_API_KEY`, `nexus-cli`, `FIREWORKS_API_KEY`, or `OPENAI_API_KEY`.
+    /// Never returns the secret value.
+    pub fn auth_source(&self) -> &'static str {
+        self.source.label()
+    }
 }
 
 /// Returns true when `base_url` targets `fireworks.ai` or one of its subdomains.
@@ -162,19 +169,36 @@ pub fn is_fireworks_base_url(base_url: &str) -> bool {
 /// Resolve an API key using the process environment and, for Fireworks base
 /// URLs only, the Fireworks Nexus stored-key exporter.
 ///
-/// Order:
-/// 1. `WWPD_API_KEY`
-/// 2. `FIREWORKS_API_KEY`
-/// 3. `OPENAI_API_KEY` (only for non-Fireworks base URLs)
-/// 4. Nexus stored key (only for Fireworks base URLs)
-pub fn resolve_api_key(base_url: &str) -> Result<ApiKey, ConfigError> {
-    resolve_api_key_with(base_url, |name| env::var(name).ok(), discover_nexus_key)
+/// Priority:
+/// 1. `WWPD_API_KEY` always wins (explicit override).
+/// 2. For Fireworks base URLs:
+///    - When the requested model is `auto` (the Nexus Auto router default) or
+///      `prefer_nexus` is set, the Fireworks Nexus CLI stored key is tried
+///      first, falling back to `FIREWORKS_API_KEY` only when Nexus has no
+///      stored key.
+///    - For a specific non-`auto` model, `FIREWORKS_API_KEY` is used when
+///      present; otherwise the Nexus CLI stored key is tried.
+/// 3. For non-Fireworks base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
+pub fn resolve_api_key(
+    base_url: &str,
+    model: &str,
+    prefer_nexus: bool,
+) -> Result<ApiKey, ConfigError> {
+    resolve_api_key_with(
+        base_url,
+        model,
+        prefer_nexus,
+        |name| env::var(name).ok(),
+        discover_nexus_key,
+    )
 }
 
 /// Testable core of [`resolve_api_key`] with injected environment and
 /// Nexus-discovery implementations.
 pub fn resolve_api_key_with<F, N>(
     base_url: &str,
+    model: &str,
+    prefer_nexus: bool,
     get_env: F,
     discover_nexus: N,
 ) -> Result<ApiKey, ConfigError>
@@ -187,16 +211,29 @@ where
     if let Some(key) = env_key("WWPD_API_KEY", KeySource::WwpdEnv, &get_env)? {
         return Ok(key);
     }
-    if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
-        return Ok(key);
-    }
-    if !fireworks {
-        if let Some(key) = env_key("OPENAI_API_KEY", KeySource::OpenAiEnv, &get_env)? {
+
+    if fireworks {
+        let nexus_first = prefer_nexus || is_auto_model(model);
+        if nexus_first {
+            if let Some(key) = discover_nexus() {
+                return Ok(key);
+            }
+            if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
+                return Ok(key);
+            }
+        } else {
+            if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
+                return Ok(key);
+            }
+            if let Some(key) = discover_nexus() {
+                return Ok(key);
+            }
+        }
+    } else {
+        if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
             return Ok(key);
         }
-    }
-    if fireworks {
-        if let Some(key) = discover_nexus() {
+        if let Some(key) = env_key("OPENAI_API_KEY", KeySource::OpenAiEnv, &get_env)? {
             return Ok(key);
         }
     }
@@ -205,6 +242,12 @@ where
         base_url: base_url.trim().to_owned(),
         hint: missing_key_hint(fireworks).to_owned(),
     })
+}
+
+/// Whether the model id selects the Fireworks Nexus `auto` router.
+fn is_auto_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
 }
 
 fn missing_key_hint(fireworks: bool) -> &'static str {
@@ -495,9 +538,21 @@ mod tests {
         pairs: &[(&str, &str)],
         nexus: Option<&str>,
     ) -> Result<ApiKey, ConfigError> {
+        resolve_with_env_model(base_url, "auto", false, pairs, nexus)
+    }
+
+    fn resolve_with_env_model(
+        base_url: &str,
+        model: &str,
+        prefer_nexus: bool,
+        pairs: &[(&str, &str)],
+        nexus: Option<&str>,
+    ) -> Result<ApiKey, ConfigError> {
         let map = env_map(pairs);
         resolve_api_key_with(
             base_url,
+            model,
+            prefer_nexus,
             |name| map.get(name).cloned(),
             || nexus.and_then(|raw| ApiKey::new(raw, KeySource::NexusStored).ok()),
         )
@@ -544,10 +599,14 @@ mod tests {
         )
         .expect("key resolves");
         assert_eq!(key.source(), KeySource::WwpdEnv);
+        assert_eq!(key.auth_source(), "WWPD_API_KEY");
         assert_eq!(key.expose_secret(), "wwpd-key");
 
-        let key = resolve_with_env(
+        // A specific non-auto model prefers FIREWORKS_API_KEY over Nexus.
+        let key = resolve_with_env_model(
             "https://api.fireworks.ai/inference/v1",
+            "accounts/fireworks/models/llama-v3p1-8b-instruct",
+            false,
             &[
                 ("FIREWORKS_API_KEY", "fw-key"),
                 ("OPENAI_API_KEY", "oa-key"),
@@ -556,7 +615,79 @@ mod tests {
         )
         .expect("key resolves");
         assert_eq!(key.source(), KeySource::FireworksEnv);
+        assert_eq!(key.auth_source(), "FIREWORKS_API_KEY");
         assert_eq!(key.expose_secret(), "fw-key");
+    }
+
+    #[test]
+    fn auto_model_prefers_nexus_over_stale_fireworks_env() {
+        // Live bug: an old Fireworks Platform FIREWORKS_API_KEY in the shell
+        // must not shadow a signed-in Nexus CLI account for the `auto` router.
+        let key = resolve_with_env_model(
+            "https://api.fireworks.ai/inference/v1",
+            "auto",
+            false,
+            &[("FIREWORKS_API_KEY", "stale-platform-key")],
+            Some("nexus-key"),
+        )
+        .expect("nexus key resolves");
+        assert_eq!(key.source(), KeySource::NexusStored);
+        assert_eq!(key.auth_source(), "nexus-cli");
+        assert_eq!(key.expose_secret(), "nexus-key");
+
+        // Fall back to FIREWORKS_API_KEY only when Nexus has no stored key.
+        let key = resolve_with_env_model(
+            "https://api.fireworks.ai/inference/v1",
+            "auto",
+            false,
+            &[("FIREWORKS_API_KEY", "fw-fallback")],
+            None,
+        )
+        .expect("env fallback resolves");
+        assert_eq!(key.source(), KeySource::FireworksEnv);
+        assert_eq!(key.expose_secret(), "fw-fallback");
+    }
+
+    #[test]
+    fn prefer_nexus_uses_nexus_first_for_specific_models() {
+        let key = resolve_with_env_model(
+            "https://api.fireworks.ai/inference/v1",
+            "accounts/fireworks/models/custom",
+            true,
+            &[("FIREWORKS_API_KEY", "stale-platform-key")],
+            Some("nexus-key"),
+        )
+        .expect("nexus key resolves");
+        assert_eq!(key.source(), KeySource::NexusStored);
+        assert_eq!(key.auth_source(), "nexus-cli");
+
+        // WWPD_API_KEY still beats an explicit --prefer-nexus.
+        let key = resolve_with_env_model(
+            "https://api.fireworks.ai/inference/v1",
+            "auto",
+            true,
+            &[
+                ("WWPD_API_KEY", "explicit-key"),
+                ("FIREWORKS_API_KEY", "fw"),
+            ],
+            Some("nexus-key"),
+        )
+        .expect("wwpd override resolves");
+        assert_eq!(key.source(), KeySource::WwpdEnv);
+    }
+
+    #[test]
+    fn specific_model_uses_nexus_when_fireworks_env_is_unset() {
+        let key = resolve_with_env_model(
+            "https://api.fireworks.ai/inference/v1",
+            "accounts/fireworks/models/custom",
+            false,
+            &[],
+            Some("nexus-key"),
+        )
+        .expect("nexus fallback resolves");
+        assert_eq!(key.source(), KeySource::NexusStored);
+        assert_eq!(key.auth_source(), "nexus-cli");
     }
 
     #[test]
@@ -579,10 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn nexus_is_used_only_for_fireworks_and_only_when_env_is_empty() {
+    fn nexus_is_used_only_for_fireworks_and_only_when_appropriate() {
         let called = Cell::new(false);
         let key = resolve_api_key_with(
             "https://api.fireworks.ai/inference/v1",
+            "auto",
+            false,
             |_| None,
             || {
                 called.set(true);
@@ -596,6 +729,8 @@ mod tests {
         let called = Cell::new(false);
         let err = resolve_api_key_with(
             "http://localhost:11434/v1",
+            "auto",
+            false,
             |_| None,
             || {
                 called.set(true);
@@ -606,13 +741,32 @@ mod tests {
         assert!(!called.get());
         assert!(matches!(err, ConfigError::MissingApiKey { .. }));
 
+        // Auto tries Nexus first even when FIREWORKS_API_KEY is set.
         let called = Cell::new(false);
         let key = resolve_api_key_with(
             "https://api.fireworks.ai/inference/v1",
+            "auto",
+            false,
             |name| (name == "FIREWORKS_API_KEY").then(|| "fw-env".to_owned()),
             || {
                 called.set(true);
                 None
+            },
+        )
+        .expect("env fallback resolves");
+        assert!(called.get());
+        assert_eq!(key.source(), KeySource::FireworksEnv);
+
+        // A specific model uses FIREWORKS_API_KEY without touching Nexus.
+        let called = Cell::new(false);
+        let key = resolve_api_key_with(
+            "https://api.fireworks.ai/inference/v1",
+            "accounts/fireworks/models/specific",
+            false,
+            |name| (name == "FIREWORKS_API_KEY").then(|| "fw-env".to_owned()),
+            || {
+                called.set(true);
+                Some(ApiKey::new("nexus-key", KeySource::NexusStored).expect("valid"))
             },
         )
         .expect("env key resolves");
@@ -667,6 +821,18 @@ mod tests {
         let debug = format!("{key:?}");
         assert!(!debug.contains("super-secret-value"));
         assert!(debug.contains("REDACTED"));
+
+        for (source, expected) in [
+            (KeySource::WwpdEnv, "WWPD_API_KEY"),
+            (KeySource::NexusStored, "nexus-cli"),
+            (KeySource::FireworksEnv, "FIREWORKS_API_KEY"),
+            (KeySource::OpenAiEnv, "OPENAI_API_KEY"),
+        ] {
+            let key = ApiKey::new("secret-value", source).expect("valid");
+            assert_eq!(key.auth_source(), expected);
+            assert_eq!(key.source_label(), expected);
+            assert!(!key.auth_source().contains("secret-value"));
+        }
     }
 
     #[test]

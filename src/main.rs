@@ -19,18 +19,9 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
     match cli.command {
         Commands::Suggest(args) => wwpd::suggest::run_suggest(&args),
         Commands::Persona(args) => wwpd::persona::run_persona(&args),
-        Commands::Run(_) => Err(AppError::NotImplemented {
-            command: "run",
-            stage: "Stage 2",
-        }),
-        Commands::Watch(_) => Err(AppError::NotImplemented {
-            command: "watch",
-            stage: "Stage 2",
-        }),
-        Commands::Demo(_) => Err(AppError::NotImplemented {
-            command: "demo",
-            stage: "Stage 2",
-        }),
+        Commands::Run(args) => wwpd::run::run_run(&args),
+        Commands::Watch(args) => wwpd::watch::run_watch(&args),
+        Commands::Demo(args) => wwpd::demo::run_demo(&args),
         Commands::Bench(_) => Err(AppError::NotImplemented {
             command: "bench",
             stage: "Stage 3",

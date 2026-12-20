@@ -87,6 +87,10 @@ pub struct SuggestArgs {
     #[arg(long)]
     pub offline: bool,
 
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
+
     /// Emit machine-readable JSON
     #[arg(long)]
     pub json: bool,
@@ -95,8 +99,6 @@ pub struct SuggestArgs {
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub history_dir: Option<PathBuf>,
 }
-
-/// Options for `wwpd persona`.
 #[derive(Debug, Clone, Args)]
 pub struct PersonaArgs {
     #[command(subcommand)]
@@ -145,6 +147,30 @@ pub struct RunArgs {
     #[arg(long, value_name = "NAME_OR_PATH", default_value = DEFAULT_PERSONA)]
     pub persona: String,
 
+    /// Start with WWPD Autopilot engaged (auto-send [SAFE] prompts)
+    #[arg(long)]
+    pub auto: bool,
+
+    /// Cancelable countdown before autopilot sends a prompt
+    #[arg(long, value_name = "MS", default_value_t = 2500)]
+    pub auto_delay_ms: u64,
+
+    /// Hard safety cap on consecutive autopilot turns
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    pub max_auto_turns: usize,
+
+    /// Log what autopilot would send without injecting into the PTY
+    #[arg(long)]
+    pub dry_run_auto: bool,
+
+    /// Fallback PTY silence threshold when no JSONL transcript exists yet
+    #[arg(long, value_name = "MS", default_value_t = 1200)]
+    pub idle_ms: u64,
+
+    /// Optional JSONL audit log of predictions, gate verdicts, and actions
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub log_file: Option<PathBuf>,
+
     /// Model id ("auto" lets the Fireworks router choose)
     #[arg(long, value_name = "ID", default_value = DEFAULT_MODEL)]
     pub model: String,
@@ -157,6 +183,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub offline: bool,
 
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
+
     /// Seed context from a specific Claude Code transcript
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub session: Option<PathBuf>,
@@ -165,7 +195,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
     pub history_dir: Option<PathBuf>,
 
-    /// Command to run inside the PTY (after `--`)
+    /// Command to run inside the PTY (after `--`; defaults to `claude`)
     #[arg(last = true, value_name = "COMMAND", allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
@@ -180,6 +210,10 @@ pub struct WatchArgs {
     /// Refresh interval in milliseconds
     #[arg(long, value_name = "MS", default_value_t = 1500)]
     pub interval_ms: u64,
+
+    /// Render a single snapshot and exit
+    #[arg(long)]
+    pub once: bool,
 
     /// Persona name or path to a .toml persona file
     #[arg(long, value_name = "NAME_OR_PATH", default_value = DEFAULT_PERSONA)]
@@ -196,6 +230,10 @@ pub struct WatchArgs {
     /// Use the deterministic local predictor
     #[arg(long)]
     pub offline: bool,
+
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
 
     /// Emit machine-readable JSON
     #[arg(long)]
@@ -213,6 +251,32 @@ pub struct DemoArgs {
     #[arg(long, value_name = "NAME_OR_PATH", default_value = DEFAULT_PERSONA)]
     pub persona: String,
 
+    /// Hands-free autopilot countdown demo (default: on)
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub auto: bool,
+
+    /// Disable autopilot auto-sending (manual review mode)
+    #[arg(long = "no-auto", conflicts_with = "interactive")]
+    pub no_auto: bool,
+
+    /// Interactive manual review instead of autopilot
+    #[arg(long, conflicts_with = "no_auto")]
+    pub interactive: bool,
+
+    /// Countdown before autopilot auto-sends each safe turn
+    #[arg(long, value_name = "MS", default_value_t = 1800)]
+    pub delay_ms: u64,
+
+    /// Show poteto vs strict vs ship side by side on every turn
+    #[arg(long)]
+    pub compare_personas: bool,
+
     /// Model id ("auto" lets the Fireworks router choose)
     #[arg(long, value_name = "ID", default_value = DEFAULT_MODEL)]
     pub model: String,
@@ -224,6 +288,14 @@ pub struct DemoArgs {
     /// Use the deterministic local predictor
     #[arg(long)]
     pub offline: bool,
+
+    /// Force online mode (fail if no API key is available)
+    #[arg(long, conflicts_with = "offline")]
+    pub live: bool,
+
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
 
     /// Emit machine-readable JSON
     #[arg(long)]
@@ -256,6 +328,10 @@ pub struct BenchArgs {
     /// Use the deterministic local predictor
     #[arg(long)]
     pub offline: bool,
+
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
 
     /// Emit machine-readable JSON
     #[arg(long)]
@@ -319,5 +395,107 @@ mod tests {
             "--offline",
         ]);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn run_parses_autopilot_flags_and_trailing_command() {
+        let parsed = Cli::try_parse_from([
+            "wwpd",
+            "run",
+            "--auto",
+            "--persona",
+            "strict",
+            "--auto-delay-ms",
+            "900",
+            "--max-auto-turns",
+            "4",
+            "--dry-run-auto",
+            "--idle-ms",
+            "300",
+            "--log-file",
+            "audit.jsonl",
+            "--offline",
+            "--",
+            "claude",
+            "--model",
+            "auto",
+        ])
+        .expect("valid run args");
+        match parsed.command {
+            Commands::Run(args) => {
+                assert!(args.auto);
+                assert_eq!(args.persona, "strict");
+                assert_eq!(args.auto_delay_ms, 900);
+                assert_eq!(args.max_auto_turns, 4);
+                assert!(args.dry_run_auto);
+                assert_eq!(args.idle_ms, 300);
+                assert_eq!(
+                    args.log_file.as_deref(),
+                    Some(std::path::Path::new("audit.jsonl"))
+                );
+                assert!(args.offline);
+                assert_eq!(args.command, vec!["claude", "--model", "auto"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn watch_parses_once_flag() {
+        let parsed = Cli::try_parse_from(["wwpd", "watch", "--once", "--offline"])
+            .expect("valid watch args");
+        match parsed.command {
+            Commands::Watch(args) => {
+                assert!(args.once);
+                assert!(args.offline);
+                assert_eq!(args.interval_ms, 1500);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn demo_defaults_to_auto_and_supports_manual_modes() {
+        let parsed = Cli::try_parse_from(["wwpd", "demo"]).expect("valid demo args");
+        match parsed.command {
+            Commands::Demo(args) => {
+                assert!(args.auto);
+                assert!(!args.no_auto);
+                assert!(!args.interactive);
+                assert_eq!(args.delay_ms, 1800);
+                assert!(!args.compare_personas);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "wwpd",
+            "demo",
+            "--offline",
+            "--no-auto",
+            "--compare-personas",
+            "--delay-ms",
+            "250",
+        ])
+        .expect("valid manual demo args");
+        match parsed.command {
+            Commands::Demo(args) => {
+                assert!(args.no_auto);
+                assert!(args.compare_personas);
+                assert_eq!(args.delay_ms, 250);
+                assert!(args.offline);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let interactive =
+            Cli::try_parse_from(["wwpd", "demo", "--interactive"]).expect("interactive parses");
+        match interactive.command {
+            Commands::Demo(args) => assert!(args.interactive),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["wwpd", "demo", "--no-auto", "--interactive"]).is_err());
+        assert!(Cli::try_parse_from(["wwpd", "demo", "--offline", "--live"]).is_err());
     }
 }

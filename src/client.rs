@@ -90,77 +90,107 @@ pub fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
-/// Call an OpenAI-compatible `/chat/completions` endpoint.
-pub fn chat_completion(req: &CompletionRequest<'_>) -> Result<CompletionResponse, ClientError> {
-    let base_url = req.base_url.trim();
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return Err(ClientError::InvalidRequest(format!(
-            "base URL `{base_url}` must start with http:// or https://"
-        )));
+/// Reusable HTTP predictor that keeps a single `ureq::Agent` alive across
+/// calls so multi-turn sessions reuse TLS and HTTP keep-alive connections.
+#[derive(Debug, Clone)]
+pub struct HttpPredictor {
+    agent: ureq::Agent,
+}
+
+impl HttpPredictor {
+    /// Build a predictor with conservative connect/read timeouts and a small
+    /// per-host keep-alive pool.
+    pub fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .redirects(0)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .build();
+        Self { agent }
     }
-    if req.model.trim().is_empty() {
-        return Err(ClientError::InvalidRequest(
-            "model id must not be empty".to_owned(),
-        ));
-    }
 
-    let url = chat_completions_url(base_url);
-    let body = build_request_body(
-        req.model.trim(),
-        req.system_prompt,
-        req.user_prompt,
-        req.max_tokens.max(MIN_MAX_TOKENS),
-    );
-    let secret = req.api_key.expose_secret();
-    let authorization = format!("Bearer {secret}");
+    /// Call an OpenAI-compatible `/chat/completions` endpoint.
+    pub fn complete(&self, req: &CompletionRequest<'_>) -> Result<CompletionResponse, ClientError> {
+        let base_url = req.base_url.trim();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(ClientError::InvalidRequest(format!(
+                "base URL `{base_url}` must start with http:// or https://"
+            )));
+        }
+        if req.model.trim().is_empty() {
+            return Err(ClientError::InvalidRequest(
+                "model id must not be empty".to_owned(),
+            ));
+        }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirects(0)
-        .build();
+        let url = chat_completions_url(base_url);
+        let body = build_request_body(
+            req.model.trim(),
+            req.system_prompt,
+            req.user_prompt,
+            req.max_tokens.max(MIN_MAX_TOKENS),
+        );
+        let secret = req.api_key.expose_secret();
+        let authorization = format!("Bearer {secret}");
 
-    let started = Instant::now();
-    let result = agent
-        .post(&url)
-        .set("Authorization", &authorization)
-        .set("Content-Type", "application/json")
-        .set("Accept", "application/json")
-        .send_json(body);
+        let started = Instant::now();
+        let result = self
+            .agent
+            .post(&url)
+            .set("Authorization", &authorization)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body);
 
-    match result {
-        Ok(response) => {
-            let status = response.status();
-            let raw = read_limited(response.into_reader(), MAX_RESPONSE_BYTES).map_err(|err| {
-                ClientError::Transport {
-                    url: url.clone(),
-                    message: sanitize_error(
-                        &format!("could not read response body: {err}"),
-                        secret,
-                    ),
+        match result {
+            Ok(response) => {
+                let status = response.status();
+                let raw =
+                    read_limited(response.into_reader(), MAX_RESPONSE_BYTES).map_err(|err| {
+                        ClientError::Transport {
+                            url: url.clone(),
+                            message: sanitize_error(
+                                &format!("could not read response body: {err}"),
+                                secret,
+                            ),
+                        }
+                    })?;
+                let latency_ms = elapsed_ms(started);
+                if !(200..300).contains(&status) {
+                    return Err(ClientError::HttpStatus {
+                        status,
+                        message: error_message_from_body(&raw, secret),
+                    });
                 }
-            })?;
-            let latency_ms = elapsed_ms(started);
-            if !(200..300).contains(&status) {
-                return Err(ClientError::HttpStatus {
+                parse_chat_response(&raw, req.model.trim(), latency_ms)
+            }
+            Err(ureq::Error::Status(status, response)) => {
+                let raw = read_limited(response.into_reader(), MAX_ERROR_BYTES).unwrap_or_default();
+                Err(ClientError::HttpStatus {
                     status,
                     message: error_message_from_body(&raw, secret),
-                });
+                })
             }
-            parse_chat_response(&raw, req.model.trim(), latency_ms)
+            Err(ureq::Error::Transport(transport)) => Err(ClientError::Transport {
+                url,
+                message: sanitize_error(&transport.to_string(), secret),
+            }),
         }
-        Err(ureq::Error::Status(status, response)) => {
-            let raw = read_limited(response.into_reader(), MAX_ERROR_BYTES).unwrap_or_default();
-            Err(ClientError::HttpStatus {
-                status,
-                message: error_message_from_body(&raw, secret),
-            })
-        }
-        Err(ureq::Error::Transport(transport)) => Err(ClientError::Transport {
-            url,
-            message: sanitize_error(&transport.to_string(), secret),
-        }),
     }
+}
+
+impl Default for HttpPredictor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Call an OpenAI-compatible `/chat/completions` endpoint with a one-shot
+/// agent. Multi-turn callers should hold an [`HttpPredictor`] instead.
+pub fn chat_completion(req: &CompletionRequest<'_>) -> Result<CompletionResponse, ClientError> {
+    HttpPredictor::new().complete(req)
 }
 
 fn build_request_body(
@@ -653,5 +683,77 @@ mod tests {
 
         assert!(extract_json_value("no json here").is_none());
         assert!(extract_json_value("```json\n{bad json}\n```").is_none());
+    }
+
+    #[test]
+    fn http_predictor_reuses_one_keep_alive_connection_across_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().expect("mock addr");
+        let response_body = json!({
+            "model": "test-model",
+            "choices": [{"message": {"role": "assistant", "content": "{\"suggestions\":[]}"}}]
+        })
+        .to_string();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept first connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let mut request_line = String::new();
+                reader
+                    .read_line(&mut request_line)
+                    .expect("read request line");
+                paths.push(request_line.trim().to_owned());
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("read header");
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).expect("read body");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                writer
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+                writer.flush().ok();
+            }
+            paths
+        });
+
+        let predictor = HttpPredictor::new();
+        let key = dummy_key();
+        for _ in 0..2 {
+            let request = CompletionRequest {
+                base_url: &format!("http://{addr}/v1"),
+                api_key: &key,
+                model: "auto",
+                system_prompt: "s",
+                user_prompt: "u",
+                max_tokens: 2048,
+            };
+            predictor.complete(&request).expect("completion succeeds");
+        }
+        let paths = handle.join().expect("mock server finished");
+        assert_eq!(paths.len(), 2);
+        assert!(paths
+            .iter()
+            .all(|line| line.contains("POST /v1/chat/completions")));
     }
 }

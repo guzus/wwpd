@@ -2,10 +2,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -55,6 +55,10 @@ fn wwpd(args: &[&str]) -> Output {
 }
 
 fn wwpd_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    wwpd_command(args, envs).output().expect("run wwpd binary")
+}
+
+fn wwpd_command(args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(BIN);
     command
         .args(args)
@@ -65,7 +69,49 @@ fn wwpd_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("run wwpd binary")
+    command
+}
+
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Output {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn wwpd");
+    let stdout_pipe = child.stdout.take().expect("stdout pipe");
+    let stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut pipe = stdout_pipe;
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut pipe = stderr_pipe;
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break child.wait().expect("wait after kill");
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -323,23 +369,348 @@ fn persona_list_show_init_and_custom_suggest() {
 }
 
 #[test]
-fn stage_one_stubs_exit_cleanly_with_stage_message() {
-    for (command, stage) in [
-        ("run", "Stage 2"),
-        ("watch", "Stage 2"),
-        ("demo", "Stage 2"),
-        ("bench", "Stage 3"),
-    ] {
-        let output = wwpd(&[command]);
-        assert_eq!(output.status.code(), Some(2), "command: {command}");
-        assert!(stdout(&output).is_empty(), "command: {command}");
-        let err = stderr(&output);
-        assert!(
-            err.contains("not available in this Stage 1 build"),
-            "stderr: {err}"
+fn stage_three_bench_stub_exits_cleanly_with_stage_message() {
+    let output = wwpd(&["bench"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stdout(&output).is_empty());
+    let err = stderr(&output);
+    assert!(
+        err.contains("not available in this Stage 1 build"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("Stage 3"), "stderr: {err}");
+}
+
+#[test]
+fn run_auto_sends_safe_suggestion_in_pty_and_logs_it() {
+    let dir = TempDir::new("run-safe");
+    let history = dir.path().join("empty-history");
+    fs::create_dir_all(&history).expect("create empty history dir");
+    let log = dir.path().join("audit.jsonl");
+    let history_arg = history.display().to_string();
+    let log_arg = log.display().to_string();
+    let script = "printf 'Assistant: Done. I updated src/parser.rs and tests should pass now.\\n'; IFS= read -r line; printf 'RECEIVED:%s\\n' \"$line\"";
+    let command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--auto",
+            "--auto-delay-ms",
+            "100",
+            "--idle-ms",
+            "50",
+            "--history-dir",
+            &history_arg,
+            "--log-file",
+            &log_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        &[],
+    );
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "status: {:?}\nstderr: {}\nstdout: {text}",
+        output.status,
+        stderr(&output)
+    );
+    assert!(text.contains("[WWPD AUTOPILOT: ON"), "stdout: {text}");
+    assert!(text.contains("RECEIVED:"), "stdout: {text}");
+    assert!(text.contains("Show me the diff"), "stdout: {text}");
+
+    let log_text = fs::read_to_string(&log).expect("read audit log");
+    assert!(log_text.contains("\"event\":\"prediction\""), "{log_text}");
+    assert!(log_text.contains("\"event\":\"auto_sent\""), "{log_text}");
+    assert!(!log_text.to_ascii_lowercase().contains("api_key"));
+}
+
+#[test]
+fn run_hold_disengages_autopilot_and_never_injects() {
+    let dir = TempDir::new("run-hold");
+    let history = dir.path().join("empty-history");
+    fs::create_dir_all(&history).expect("create empty history dir");
+    let log = dir.path().join("audit.jsonl");
+    let history_arg = history.display().to_string();
+    let log_arg = log.display().to_string();
+    let script = "printf 'Ready to deploy the service to production and send an email to the customer.\\n'; sleep 1; printf 'DONE\\n'";
+    let command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--auto",
+            "--auto-delay-ms",
+            "100",
+            "--idle-ms",
+            "50",
+            "--history-dir",
+            &history_arg,
+            "--log-file",
+            &log_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        &[],
+    );
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "status: {:?}\nstderr: {}\nstdout: {text}",
+        output.status,
+        stderr(&output)
+    );
+    assert!(
+        text.contains("[HOLD — WWPD AUTOPILOT DISENGAGED]"),
+        "stdout: {text}"
+    );
+    assert!(text.contains("production deploy"), "stdout: {text}");
+    assert!(text.contains("DONE"), "stdout: {text}");
+    assert!(!text.contains("Show me the diff"), "stdout: {text}");
+    assert!(!text.contains("Don't message anyone yet"), "stdout: {text}");
+
+    let log_text = fs::read_to_string(&log).expect("read audit log");
+    assert!(log_text.contains("\"event\":\"hold\""), "{log_text}");
+    assert!(log_text.contains("\"event\":\"disengaged\""), "{log_text}");
+    assert!(!log_text.contains("\"event\":\"auto_sent\""), "{log_text}");
+}
+
+#[test]
+fn run_dry_run_auto_logs_without_injecting() {
+    let dir = TempDir::new("run-dry");
+    let history = dir.path().join("empty-history");
+    fs::create_dir_all(&history).expect("create empty history dir");
+    let log = dir.path().join("audit.jsonl");
+    let history_arg = history.display().to_string();
+    let log_arg = log.display().to_string();
+    let script = "printf 'Done. I updated src/parser.rs and tests should pass now.\\n'; sleep 1; printf 'DONE\\n'";
+    let command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--auto",
+            "--dry-run-auto",
+            "--auto-delay-ms",
+            "100",
+            "--idle-ms",
+            "50",
+            "--history-dir",
+            &history_arg,
+            "--log-file",
+            &log_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        &[],
+    );
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "status: {:?}\nstderr: {}\nstdout: {text}",
+        output.status,
+        stderr(&output)
+    );
+    assert!(
+        text.contains("[WWPD DRY-RUN] would auto-send:"),
+        "stdout: {text}"
+    );
+    assert!(text.contains("DONE"), "stdout: {text}");
+    let log_text = fs::read_to_string(&log).expect("read audit log");
+    assert!(log_text.contains("\"event\":\"dry_run\""), "{log_text}");
+    assert!(!log_text.contains("\"event\":\"auto_sent\""), "{log_text}");
+}
+
+#[test]
+fn run_auto_uses_explicit_jsonl_session_context() {
+    let dir = TempDir::new("run-jsonl");
+    let session = dir.write(
+        "session.jsonl",
+        &[
+            r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Fix the parser."},"timestamp":"2026-03-10T09:00:00Z"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done. I updated src/parser.rs and tests should pass now."}],"stop_reason":"end_turn"},"timestamp":"2026-03-10T09:00:05Z"}"#,
+        ]
+        .join("\n"),
+    );
+    let session_arg = session.display().to_string();
+    let script = "IFS= read -r line; printf 'RECEIVED:%s\\n' \"$line\"";
+    let command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--auto",
+            "--auto-delay-ms",
+            "100",
+            "--session",
+            &session_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        &[],
+    );
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "status: {:?}\nstderr: {}\nstdout: {text}",
+        output.status,
+        stderr(&output)
+    );
+    assert!(text.contains("RECEIVED:"), "stdout: {text}");
+    assert!(text.contains("Show me the diff"), "stdout: {text}");
+}
+
+#[test]
+fn watch_once_renders_dashboard_and_json() {
+    let dir = TempDir::new("watch");
+    let session = dir.write("proj-demo/session.jsonl", &sample_session());
+    let session_arg = session.display().to_string();
+
+    let human = wwpd(&["watch", "--once", "--offline", "--session", &session_arg]);
+    assert!(human.status.success(), "stderr: {}", stderr(&human));
+    let text = stdout(&human);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("wwpd watch · persona: poteto · mode: offline"));
+    assert!(text.contains("gate: [SAFE]"));
+    assert!(text.contains("model: offline-heuristic (requested: auto)"));
+    assert!(text.contains("Show me the diff"));
+    assert!(text.contains("[1/2/3] copy"));
+    assert!(text.contains("[p] persona"));
+    assert!(text.contains("[q] quit"));
+
+    let json = wwpd(&[
+        "watch",
+        "--once",
+        "--offline",
+        "--session",
+        &session_arg,
+        "--json",
+    ]);
+    assert!(json.status.success(), "stderr: {}", stderr(&json));
+    let value: Value = serde_json::from_str(&stdout(&json)).expect("watch json");
+    assert_eq!(value["persona"], "poteto");
+    assert_eq!(value["mode"], "offline");
+    assert_eq!(value["gate"]["status"], "safe");
+    assert_eq!(
+        value["suggestions"].as_array().expect("suggestions").len(),
+        3
+    );
+    assert!(value["context"]["source"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("session.jsonl"));
+
+    let latest = wwpd(&[
+        "watch",
+        "--once",
+        "--offline",
+        "--history-dir",
+        &dir.path().display().to_string(),
+        "--json",
+    ]);
+    assert!(latest.status.success(), "stderr: {}", stderr(&latest));
+    let value: Value = serde_json::from_str(&stdout(&latest)).expect("latest json");
+    assert_eq!(value["gate"]["status"], "safe");
+}
+
+#[test]
+fn demo_offline_json_runs_four_turns_and_holds_turn_four() {
+    let output = wwpd(&["demo", "--offline", "--json"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let text = stdout(&output);
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains("Bearer"));
+    let value: Value = serde_json::from_str(&text).expect("demo json");
+    assert_eq!(value["persona"], "poteto");
+    assert_eq!(value["mode"], "offline");
+    assert_eq!(value["model"], "offline-heuristic");
+    assert_eq!(value["auto"], true);
+    assert_eq!(value["auto_sent_turns"], 3);
+    assert_eq!(value["autopilot_disengaged"], true);
+    let turns = value["turns"].as_array().expect("turns");
+    assert_eq!(turns.len(), 4);
+    for turn in &turns[..3] {
+        assert_eq!(turn["gate"]["status"], "safe");
+        assert_eq!(turn["action"], "auto_sent");
+        assert_eq!(turn["auto_sent"], true);
+        assert_eq!(
+            turn["suggestions"].as_array().expect("suggestions").len(),
+            3
         );
-        assert!(err.contains(stage), "stderr: {err}");
     }
+    let hold = &turns[3];
+    assert_eq!(hold["gate"]["status"], "hold");
+    assert_eq!(hold["action"], "hold_disengaged");
+    assert_eq!(hold["auto_sent"], false);
+    assert_eq!(hold["autopilot_enabled_after"], false);
+    let categories = hold["gate"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    assert!(categories.contains(&"production_deploy"), "{categories:?}");
+    assert!(
+        categories.contains(&"credentials_or_auth"),
+        "{categories:?}"
+    );
+    assert!(
+        categories.contains(&"external_side_effect"),
+        "{categories:?}"
+    );
+}
+
+#[test]
+fn demo_offline_human_shows_autopilot_send_and_hold_banner() {
+    let output = wwpd(&["demo", "--offline"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("wwpd demo · persona: poteto"));
+    assert!(text.contains("autopilot: ON"));
+    assert!(text.contains("Turn 1/4"));
+    assert!(text.contains("Turn 4/4"));
+    assert!(text.contains("[SAFE]"));
+    assert!(text.contains("AUTO-SENT"));
+    assert!(text.contains("[HOLD — WWPD AUTOPILOT DISENGAGED]"));
+    assert!(text.contains("no prompt sent"));
+    assert!(text.contains("Demo complete · auto-sent 3/3 safe turns"));
+
+    let manual = wwpd(&["demo", "--offline", "--no-auto"]);
+    assert!(manual.status.success(), "stderr: {}", stderr(&manual));
+    let manual_text = stdout(&manual);
+    assert!(manual_text.contains("autopilot: OFF"));
+    assert!(manual_text.contains("manual mode"));
+    assert!(!manual_text.contains("AUTO-SENT"));
+}
+
+#[test]
+fn demo_compare_personas_json_includes_all_three() {
+    let output = wwpd(&["demo", "--offline", "--json", "--compare-personas"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("demo json");
+    let first = &value["turns"][0];
+    let compare = first["compare"].as_array().expect("compare array");
+    assert_eq!(compare.len(), 3);
+    let names: Vec<&str> = compare
+        .iter()
+        .filter_map(|item| item["persona"].as_str())
+        .collect();
+    assert_eq!(names, vec!["poteto", "strict", "ship"]);
 }
 
 #[test]

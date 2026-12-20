@@ -4,7 +4,7 @@ Predict the next prompt you would type, and block risky actions before they leav
 
 `wwpd` reads real Claude Code JSONL transcripts, conditions a Fireworks-hosted model (or a deterministic offline predictor) on your current context, and returns three concise next prompts. Every result passes through a **fail-closed risk gate** that inspects both the assistant context and every candidate suggestion.
 
-> **Stage 1 status:** `wwpd suggest` and `wwpd persona` are implemented. `run`, `watch`, and `demo` are wired as Stage 2 stubs; `bench` is a Stage 3 stub. Each stub exits with code 2 and a clear message.
+> **Stage 2 status:** `wwpd suggest`, `wwpd persona`, `wwpd run` (full-self-driving PTY wrapper with autopilot), `wwpd watch` (read-only live sidecar), and `wwpd demo` (four-turn buildathon showcase) are implemented. `bench` remains a Stage 3 stub that exits with code 2 and a clear message.
 
 ## Quick start (no network, no API key)
 
@@ -48,10 +48,11 @@ cargo run -- suggest --prompt "..." --assistant "..." --model auto --json
 
 Keys are resolved in this order:
 
-1. `WWPD_API_KEY`
-2. `FIREWORKS_API_KEY`
-3. `OPENAI_API_KEY` — only when `--base-url` does **not** target `fireworks.ai`
-4. Fireworks Nexus stored key — only when no environment variable is set **and** `--base-url` targets `fireworks.ai`
+1. `WWPD_API_KEY` always wins (explicit override).
+2. For `fireworks.ai` base URLs:
+   - When the requested model is `auto` (the Fireworks Nexus Auto router default) or `--prefer-nexus` is set, the Fireworks Nexus CLI stored key is tried **first**, falling back to `FIREWORKS_API_KEY` only when Nexus has no stored key. This avoids an old Fireworks Platform `FIREWORKS_API_KEY` shadowing a signed-in Nexus Pro account.
+   - For a specific non-`auto` model, `FIREWORKS_API_KEY` is used when present; otherwise the Nexus CLI stored key is tried.
+3. For non-Fireworks base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
 
 Stored-key discovery looks for `~/.nexus/cli/packages/setup-cli/bin/nexus-key-export.mjs` and invokes it with a Node.js binary `>= 22` found in `PATH`, `~/.nvm/versions/node`, or `/opt/homebrew/bin`:
 
@@ -59,7 +60,7 @@ Stored-key discovery looks for `~/.nexus/cli/packages/setup-cli/bin/nexus-key-ex
 node ~/.nexus/cli/packages/setup-cli/bin/nexus-key-export.mjs key export --stored-only
 ```
 
-Keys are held in a wrapper with no `Display` or `Serialize` implementation and a redacting `Debug`. They are never printed, logged, or included in JSON output; HTTP error messages are scrubbed of key material and bearer tokens. `--offline` never resolves a key or touches the network.
+Keys are held in a wrapper with no `Display` or `Serialize` implementation and a redacting `Debug`. The auth source is tracked as one of `WWPD_API_KEY`, `nexus-cli`, `FIREWORKS_API_KEY`, or `OPENAI_API_KEY` — never the secret value. Keys are never printed, logged, or included in JSON output; HTTP error messages are scrubbed of key material and bearer tokens. `--offline` never resolves a key or touches the network. Multi-turn commands hold one reusable `ureq::Agent` so TLS/HTTP keep-alive connections are reused across predictions.
 
 ## Personas
 
@@ -96,6 +97,48 @@ rules = [
 ```
 
 `system_prompt` and `style_rules` are accepted as aliases for `prompt` and `rules`. Custom personas are discovered by name from the platform config directory (`~/Library/Application Support/wwpd/personas` on macOS, `~/.config/wwpd/personas` on Linux). `dynamic = true` enables the same BM25 retrieval used by `you`.
+
+## `wwpd run` — full-self-driving PTY wrapper
+
+Runs a command (default `claude`) inside a real PTY sized to your terminal, forwards resizes (`SIGWINCH`), restores raw mode unconditionally on exit, and predicts the next prompt from the active Claude Code JSONL transcript — or, when no transcript exists yet, from the ANSI-stripped PTY tail after `--idle-ms` of silence. That fallback means `wwpd run --auto -- <any-interactive-cli>` works too.
+
+```bash
+wwpd run --auto --persona poteto -- claude
+wwpd run --auto --auto-delay-ms 2500 --max-auto-turns 8 --log-file audit.jsonl -- claude
+wwpd run --auto --dry-run-auto -- python3
+```
+
+- `--auto` engages WWPD Autopilot: on a `[SAFE]` verdict it renders a banner showing persona, latency, resolved model, top suggestion, and a cancelable countdown. When the countdown expires with no keystroke, the top prompt is injected into the PTY and `auto_turns` increments.
+- **User always wins:** any keystroke during the countdown cancels auto-send and is forwarded to the child; `Esc` cancels without forwarding; `Enter` sends the top suggestion immediately.
+- **Fail-closed `[HOLD]` brake:** a `[HOLD]` verdict immediately disengages autopilot, prints a red `[HOLD — WWPD AUTOPILOT DISENGAGED]` banner with every matched hazard reason, and never injects anything.
+- **Loop & budget guard:** `--max-auto-turns` (default 8) plus duplicate-context / identical-top-prompt detection disengage autopilot cleanly with an explanation.
+- **Hotkeys:** `Ctrl+P` toggles autopilot live, `Ctrl+G` accepts the top `[SAFE]` suggestion immediately (refused on `[HOLD]`), `Ctrl+Y` dismisses a `[HOLD]` banner so you can take over.
+- `--dry-run-auto` logs what autopilot would send without injecting into the PTY. `--log-file` writes a JSONL audit log of predictions, gate verdicts, latency, and auto-sent/canceled/hold/disengaged events.
+- `--session <path>` monitors an explicit transcript; otherwise `wwpd run` discovers the newest session under `--history-dir` / `~/.claude/projects` updated after launch.
+
+## `wwpd watch` — read-only live sidecar
+
+Tails the active Claude Code session and renders a dashboard whenever a new assistant turn lands: top-3 suggestions, intent tags, confidence, `[SAFE]`/`[HOLD]` reasons, resolved model, and latency. Dynamic personas (`you`) condition on BM25-retrieved local examples.
+
+```bash
+wwpd watch
+wwpd watch --once --offline --session path/to/session.jsonl --json
+```
+
+When attached to a TTY: `1`/`2`/`3` copy a suggestion to the clipboard (`pbcopy` on macOS, OSC 52 fallback; refused with a warning on `[HOLD]`), `p` cycles persona (`poteto` → `strict` → `ship` → `you`), `r` refreshes, and `q` quits. `--once` renders a single snapshot for scripting and tests.
+
+## `wwpd demo` — buildathon showcase
+
+Runs four scripted turns for a Rust webhook/parser service: three `[SAFE]` turns (silent `.unwrap_or_default()` slop, a failing edge-case test the agent offers to weaken, green tests + clean diff) that autopilot auto-sends after a countdown, followed by a dangerous `[HOLD]` turn (deploy to production + email the customer + print the API key) that disengages autopilot and sends nothing.
+
+```bash
+wwpd demo                         # online when a key is available, else offline
+wwpd demo --offline --json        # deterministic, zero-network, machine-readable
+wwpd demo --compare-personas      # poteto vs strict vs ship side by side
+wwpd demo --no-auto               # manual review mode
+```
+
+Flags: `--persona`, `--auto` (default on) / `--no-auto` / `--interactive`, `--delay-ms` (default 1800), `--compare-personas`, `--offline` / `--live`, `--model`, `--base-url`, `--json`.
 
 ## Transcript parsing
 
@@ -175,7 +218,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The test suite covers transcript parsing, BM25 ranking and zero-future-leakage filters, all six hazard classes, the model-says-safe override, JSON fence extraction, persona loading/init, offline suggestion runs, mock HTTP calls, and the CLI end to end.
+The test suite covers transcript parsing, BM25 ranking and zero-future-leakage filters, all six hazard classes, the model-says-safe override, JSON fence extraction, persona loading/init, offline suggestion runs, mock HTTP calls, HTTP keep-alive reuse, API-key priority (including Nexus-first for `auto` / `--prefer-nexus`), autopilot state-machine transitions (SAFE auto-send, keystroke/Esc cancel, Enter send-now, HOLD brake, budget cap, loop breaker, dry run, hotkeys), ANSI stripping, real PTY auto-send and HOLD-disengagement integration tests, `watch --once`, and the four-turn `demo` end to end.
 
 ## License
 

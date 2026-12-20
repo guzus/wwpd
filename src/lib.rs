@@ -8,13 +8,16 @@
 pub mod cli;
 pub mod client;
 pub mod config;
+pub mod demo;
 pub mod error;
 pub mod persona;
 pub mod pty;
 pub mod retrieval;
+pub mod run;
 pub mod safety;
 pub mod suggest;
 pub mod transcript;
+pub mod watch;
 
 #[cfg(test)]
 mod testutil;
