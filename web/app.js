@@ -311,13 +311,13 @@
         const row = el("div", "cd__row", `<span>auto-send in <span class="tick">3.0s</span></span><span>Esc cancels · Step sends now</span>`);
         card.appendChild(bar);
         card.appendChild(row);
-        btnCancel.disabled = false;
+        if (btnCancel) btnCancel.disabled = false;
         startCountdown(bar.firstChild, $(".tick", row));
         return "async";
       }
       case 6: {
         stopCountdown();
-        btnCancel.disabled = true;
+        if (btnCancel) btnCancel.disabled = true;
         const row = $(".cd__row", wwpdPane);
         if (row) row.innerHTML = `<span style="color:#6EE7B7">sent · [AUTO-SENT · SAFE]</span><span>0 keys pressed</span>`;
         const fill = $(".cd__fill", wwpdPane);
@@ -361,7 +361,7 @@
 
   function finish() {
     sim.ended = true;
-    btnCancel.disabled = true;
+    if (btnCancel) btnCancel.disabled = true;
     if (sim.mode === "auto" && !sim.touched && !reduceMotion) {
       later(() => {
         sim.scenario = (sim.scenario + 1) % SCENARIOS.length;
@@ -419,7 +419,7 @@
     clearLater();
     sim.canceled = true;
     sim.ended = true;
-    btnCancel.disabled = true;
+    if (btnCancel) btnCancel.disabled = true;
     const row = $(".cd__row", wwpdPane);
     if (row) row.innerHTML = `<span class="tick">[CANCELED]</span><span>you took over · nothing sent</span>`;
     addLine(claudePane, "ln--cancel", "Countdown canceled. You have the wheel.");
@@ -440,7 +440,7 @@
     sim.canceled = false;
     claudePane.innerHTML = "";
     wwpdPane.innerHTML = "";
-    btnCancel.disabled = true;
+    if (btnCancel) btnCancel.disabled = true;
     setPill("live");
     $("#sim-title").textContent = `wwpd run --auto --persona ${sim.persona} -- claude`;
     $("#ts-persona").textContent = `persona: ${sim.persona}`;
@@ -532,30 +532,36 @@
       })
     );
 
-    $("#sim-replay").addEventListener("click", () => {
-      sim.touched = true;
-      sim.mode = reduceMotion ? "manual" : "auto";
-      reset();
-      if (sim.mode === "auto") advance(false);
-      else advance(true);
-    });
-    $("#sim-step").addEventListener("click", () => {
-      sim.touched = true;
-      if (sim.ended) {
-        sim.mode = "manual";
+    const replayBtn = $("#sim-replay");
+    if (replayBtn) {
+      replayBtn.addEventListener("click", () => {
+        sim.touched = true;
+        sim.mode = reduceMotion ? "manual" : "auto";
         reset();
-        advance(true);
-        return;
-      }
-      if (sim.mode === "auto") {
-        sim.mode = "manual";
-        clearLater();
-        pauseCountdown();
-        if (sim.cd) sim.cd.tick.textContent = "paused";
-      }
-      next();
-    });
-    btnCancel.addEventListener("click", cancelCountdown);
+        if (sim.mode === "auto") advance(false);
+        else advance(true);
+      });
+    }
+    const stepBtn = $("#sim-step");
+    if (stepBtn) {
+      stepBtn.addEventListener("click", () => {
+        sim.touched = true;
+        if (sim.ended) {
+          sim.mode = "manual";
+          reset();
+          advance(true);
+          return;
+        }
+        if (sim.mode === "auto") {
+          sim.mode = "manual";
+          clearLater();
+          pauseCountdown();
+          if (sim.cd) sim.cd.tick.textContent = "paused";
+        }
+        next();
+      });
+    }
+    if (btnCancel) btnCancel.addEventListener("click", cancelCountdown);
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && sim.cd) {
         e.preventDefault();
@@ -1008,6 +1014,6 @@
   initCopy();
   initSim();
   initFleet();
-  initPersonas();
+  if ($(".px__tab")) initPersonas();
   initChart();
 })();

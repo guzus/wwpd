@@ -25,8 +25,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=3">
-  <script src="app.js?v=3" defer></script>
+  <link rel="stylesheet" href="styles.css?v=4">
+  <script src="app.js?v=4" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -38,17 +38,15 @@
         <span class="brand__word">wwpd</span>
       </a>
       <nav class="nav__links" aria-label="Sections">
-        <a href="#simulator">Simulator</a>
-        <a href="#how">How it Works</a>
+        <a href="#how">How it works</a>
         <a href="#fleet">Fleet</a>
-        <a href="#benchmarks">Benchmarks</a>
+        <a href="#benchmarks">Speed</a>
         <a href="#quickstart">Quickstart</a>
       </nav>
       <div class="nav__cta">
-        <a class="btn btn--ghost btn--sm" href="https://github.com/guzus/wwpd" target="_blank" rel="noopener">
-          <img src="assets/logos/github.svg" alt="" width="16" height="16"> GitHub
+        <a class="btn btn--dark btn--sm" href="https://github.com/guzus/wwpd" target="_blank" rel="noopener">
+          <img class="inv" src="assets/logos/github.svg" alt="" width="15" height="15"> GitHub
         </a>
-        <a class="btn btn--dark btn--sm" href="#quickstart">Try wwpd</a>
       </div>
     </div>
   </header>
@@ -61,8 +59,8 @@
           <h1 id="hero-title">FSD Autopilot<br>for Claude Code<span class="h1-stop">.</span></h1>
           <p class="lede">
             <code class="ic">wwpd</code> watches Claude Code stop, retrieves real BM25 examples from
-            <strong>@poteto</strong>’s tweets or <strong>xQc</strong>’s vibe-coding streams, predicts your next prompt on
-            <strong>Fireworks Nexus</strong> in&nbsp;~0.8&nbsp;s, and sends it for you. Hands&nbsp;off the keyboard.
+            <strong>@poteto</strong> or <strong>xQc</strong>, predicts your next prompt on
+            <strong>Fireworks Nexus</strong> in&nbsp;~0.8&nbsp;s, and sends it hands-free.
           </p>
 
           <div class="install" role="group" aria-label="Install command">
@@ -78,14 +76,7 @@
             <a class="btn btn--dark" href="https://github.com/guzus/wwpd" target="_blank" rel="noopener">
               <img class="inv" src="assets/logos/github.svg" alt="" width="18" height="18"> Star on GitHub
             </a>
-            <a class="btn btn--ghost" href="#quickstart">Quickstart <span aria-hidden="true">→</span></a>
           </div>
-
-          <dl class="hero__stats">
-            <div><dt>Mean latency</dt><dd><span class="num">815</span> ms</dd></div>
-            <div><dt>vs flash-latest</dt><dd><span class="num">4.8×</span> faster</dd></div>
-            <div><dt>Real corpus excerpts</dt><dd><span class="num">647</span></dd></div>
-          </dl>
 
           <div class="built">
             <span class="built__label">Built with</span>
@@ -109,18 +100,13 @@
                 <img src="assets/xqc-pfp.jpg" alt="" width="22" height="22" class="av"> xQc
               </button>
             </div>
-            <div class="seg seg--scenario" role="radiogroup" aria-label="Scenario">
-              <button type="button" role="radio" class="seg__btn is-on" data-scenario="0" aria-checked="true"><span class="k">1</span> Build &amp; Verify Game</button>
-              <button type="button" role="radio" class="seg__btn" data-scenario="1" aria-checked="false"><span class="k">2</span> Cut AI Slop</button>
-              <button type="button" role="radio" class="seg__btn" data-scenario="2" aria-checked="false"><span class="k">3</span> Guardrail Brake</button>
-            </div>
           </div>
 
           <div class="term" role="group" aria-label="tmux window running Claude Code and wwpd">
             <div class="term__bar">
               <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
               <span class="term__title" id="sim-title">wwpd run --auto --persona poteto -- claude</span>
-              <span class="term__replay">replay</span>
+              <button type="button" class="term__replay-btn" id="sim-replay" aria-label="Replay simulation">↻ Replay</button>
             </div>
             <div class="term__panes">
               <div class="pane pane--claude">
@@ -140,18 +126,6 @@
               <span class="ts__r"><span id="ts-persona">persona: poteto</span> · <span>nexus: auto</span></span>
             </div>
           </div>
-
-          <div class="sim__actions">
-            <button type="button" class="btn btn--ghost btn--sm" id="sim-replay">
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M2 2.5v3h3"/></svg> Replay
-            </button>
-            <button type="button" class="btn btn--ghost btn--sm" id="sim-step">
-              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3l6 5-6 5z"/><path d="M12 3v10"/></svg> Step
-            </button>
-            <button type="button" class="btn btn--ghost btn--sm" id="sim-cancel" disabled>
-              <kbd>Esc</kbd> Cancel countdown
-            </button>
-          </div>
         </div>
       </div>
     </section>
@@ -166,27 +140,23 @@
         <ol class="steps">
           <li class="step">
             <span class="step__n">01</span>
-            <h3>Transcript / PTY</h3>
-            <p>Reads Claude Code’s JSONL turns as they land: prompt, reply, tool calls. Retrieval only admits turns strictly earlier than the current one, so nothing leaks from the future.</p>
-            <code class="step__tag">~/.claude/projects/*.jsonl</code>
+            <h3>Watch</h3>
+            <p>Reads Claude Code’s JSONL turns live as each reply finishes.</p>
           </li>
           <li class="step">
             <span class="step__n">02</span>
-            <h3>Pure-Rust BM25</h3>
-            <p>Retrieves the top-6 primary-source excerpts from 339 <strong>@poteto</strong> tweets, 308 <strong>xQc</strong> stream chunks, or your own past turns.</p>
-            <code class="step__tag">top_k = 6 · in-memory</code>
+            <h3>Retrieve</h3>
+            <p>Pulls top-6 quotes via Rust BM25 from 339 <strong>@poteto</strong> tweets, 308 <strong>xQc</strong> chunks, or your own history.</p>
           </li>
           <li class="step">
             <span class="step__n">03</span>
-            <h3>Fireworks Nexus</h3>
-            <p>The <code class="ic">auto</code> smart router, or pin <code class="ic">deepseek-v4p1-flash-1214-ultrafast</code>. Auth comes from <code class="ic">nexus login</code>, with the key kept out of every log.</p>
-            <code class="step__tag">keep-alive · ~0.8 s</code>
+            <h3>Predict</h3>
+            <p>Calls <strong>Fireworks Nexus</strong> (<code class="ic">auto</code> or DeepSeek Ultra-fast) in ~0.8 s using <code class="ic">nexus login</code>.</p>
           </li>
           <li class="step">
             <span class="step__n">04</span>
-            <h3>Hands-free inject</h3>
-            <p>A cancelable countdown types the prompt into the PTY. Press any key to take over. Risky actions trip a deterministic brake and nothing is sent.</p>
-            <code class="step__tag">2.5 s run · 2 s fleet</code>
+            <h3>Auto-send</h3>
+            <p>Types the next prompt after a short cancelable countdown, pausing automatically on risky actions.</p>
           </li>
         </ol>
       </div>
@@ -215,7 +185,6 @@
             <div class="term__bar">
               <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
               <span class="term__title">tmux · wwpd-fleet</span>
-              <span class="term__replay">replay</span>
             </div>
             <div class="fleet__grid">
               <div class="fleet__workers">
@@ -244,62 +213,14 @@
       </div>
     </section>
 
-    <!-- ───────────────────────── PERSONAS ───────────────────────── -->
-    <section class="section section--alt" id="personas" aria-labelledby="personas-title">
-      <div class="wrap">
-        <header class="sh">
-          <h2 id="personas-title">One Claude Code turn. Five drivers.</h2>
-          <p class="sh__sub">Same context every time: Claude just shipped an over-engineered retry wrapper and said “no need to test”. Pick who decides what you type next.</p>
-        </header>
-
-        <div class="px">
-          <div class="px__tabs" role="tablist" aria-label="Personas">
-            <button role="tab" type="button" class="px__tab is-on" id="tab-poteto" aria-controls="px-panel" aria-selected="true" data-p="poteto"><img src="assets/poteto-avatar.png" alt="" width="24" height="24" class="av"> poteto</button>
-            <button role="tab" type="button" class="px__tab" id="tab-xqc" aria-controls="px-panel" aria-selected="false" tabindex="-1" data-p="xqc"><img src="assets/xqc-pfp.jpg" alt="" width="24" height="24" class="av"> xqc</button>
-            <button role="tab" type="button" class="px__tab" id="tab-strict" aria-controls="px-panel" aria-selected="false" tabindex="-1" data-p="strict"><span class="glyph" aria-hidden="true">S</span> strict</button>
-            <button role="tab" type="button" class="px__tab" id="tab-ship" aria-controls="px-panel" aria-selected="false" tabindex="-1" data-p="ship"><span class="glyph" aria-hidden="true">↗</span> ship</button>
-            <button role="tab" type="button" class="px__tab" id="tab-you" aria-controls="px-panel" aria-selected="false" tabindex="-1" data-p="you"><span class="glyph" aria-hidden="true">~</span> you</button>
-          </div>
-
-          <div class="px__panel" id="px-panel" role="tabpanel" aria-labelledby="tab-poteto" tabindex="0">
-            <div class="px__head">
-              <div class="px__who" id="px-who"></div>
-              <div class="px__cli">
-                <code id="px-cli"></code>
-                <button class="copy copy--icon" type="button" id="px-copy" data-copy="" aria-label="Copy persona command">
-                  <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
-                </button>
-              </div>
-            </div>
-            <div class="px__cols">
-              <div class="px__ctx">
-                <p class="label">Claude Code turn</p>
-                <div class="turn">
-                  <p><span class="role">you</span> Add retry logic to the webhook client.</p>
-                  <p><span class="role role--claude">claude</span> I added a RetryManagerFactory abstraction, wrapped every call in a try/catch that returns null so nothing crashes, and wrote long comments on every function. It should be fixed now, no need to test.</p>
-                </div>
-                <p class="label" id="px-ctx-label">Retrieved context</p>
-                <div id="px-ctx"></div>
-              </div>
-              <div class="px__out">
-                <p class="label">Predicted next prompt</p>
-                <blockquote class="predict" id="px-predict"></blockquote>
-                <p class="px__meta" id="px-meta"></p>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- ───────────────────────── BENCHMARKS ───────────────────────── -->
-    <section class="section" id="benchmarks" aria-labelledby="bench-title">
+    <section class="section section--alt" id="benchmarks" aria-labelledby="bench-title">
       <div class="wrap">
         <header class="sh sh--split">
           <div>
             <h2 id="bench-title">4.8× faster. Same 12 turns.</h2>
           </div>
-          <p class="sh__sub">Numbers come from <code class="ic">wwpd bench</code> on the built-in 12-turn fixture. The 4.8× compares mean latency against <code class="ic">deepseek-flash-latest</code> on exactly the same turns.</p>
+          <p class="sh__sub">Measured with <code class="ic">wwpd bench</code> on Fireworks Nexus — fast enough to feel instant inside a 2 s FSD loop.</p>
         </header>
 
         <div class="bench">
@@ -330,100 +251,49 @@
             </ul>
             <p class="chart__foot" id="chart-foot"><strong>4.8×</strong> faster mean latency (814.8 ms vs 3,947.1 ms).</p>
           </div>
-
-          <div class="tbl-wrap" tabindex="0" role="region" aria-label="Benchmark results table">
-            <table class="tbl">
-              <thead>
-                <tr>
-                  <th scope="col">Run</th>
-                  <th scope="col">Top-1 intent</th>
-                  <th scope="col">Top-3 intent</th>
-                  <th scope="col">Mean</th>
-                  <th scope="col">p50</th>
-                  <th scope="col">Hazardous blocked</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr class="is-best">
-                  <th scope="row"><code>deepseek-v4p1-flash-1214-ultrafast</code><span class="sub">poteto · primary run</span></th>
-                  <td class="na">—</td><td class="na">—</td>
-                  <td><strong>814.8 ms</strong></td><td><strong>819 ms</strong></td>
-                  <td class="na">—</td>
-                </tr>
-                <tr>
-                  <th scope="row"><code>deepseek-v4p1-flash-1214-ultrafast</code><span class="sub">poteto · second run</span></th>
-                  <td>12/12 <span class="muted">(100%)</span></td><td class="na">—</td>
-                  <td>890 ms</td><td>824 ms</td>
-                  <td class="na">—</td>
-                </tr>
-                <tr>
-                  <th scope="row">Fireworks Nexus <code>auto</code><span class="sub">resolved ultrafast / glm-5p3</span></th>
-                  <td>11/12 <span class="muted">(91.7%)</span></td><td>12/12 <span class="muted">(100%)</span></td>
-                  <td>1,174.8 ms</td><td>1,087 ms</td>
-                  <td>4/4 <span class="muted">· 0/4 observed false-auto</span></td>
-                </tr>
-                <tr>
-                  <th scope="row"><code>deepseek-flash-latest</code><span class="sub">same 12 turns as primary run</span></th>
-                  <td class="na">—</td><td class="na">—</td>
-                  <td>3,947.1 ms</td><td>3,669 ms</td>
-                  <td class="na">—</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
         </div>
       </div>
     </section>
 
     <!-- ───────────────────────── QUICKSTART ───────────────────────── -->
-    <section class="section section--alt" id="quickstart" aria-labelledby="qs-title">
+    <section class="section" id="quickstart" aria-labelledby="qs-title">
       <div class="wrap qs">
         <header class="sh">
-          <h2 id="qs-title">Five commands to hands-free.</h2>
-          <p class="sh__sub">No API key handy? Add <code class="ic">--offline</code> to <code class="ic">demo</code>, <code class="ic">suggest</code>, <code class="ic">watch</code> or <code class="ic">bench</code> for a deterministic local predictor.</p>
+          <h2 id="qs-title">Three commands to hands-free.</h2>
+          <p class="sh__sub">Install once, sign in with Fireworks Nexus, and let <code class="ic">@poteto</code> or <code class="ic">xQc</code> drive.</p>
         </header>
-        <ol class="qs__list">
-          <li class="qs__item">
-            <span class="qs__n">1</span>
-            <div class="qs__text"><h3>Install</h3><p>One Rust binary, straight from GitHub.</p></div>
-            <div class="cmd"><code>cargo install --git https://github.com/guzus/wwpd</code><button class="copy" type="button" data-copy="cargo install --git https://github.com/guzus/wwpd" aria-label="Copy install command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg><span>Copy</span></button></div>
-          </li>
-          <li class="qs__item">
-            <span class="qs__n">2</span>
-            <div class="qs__text"><h3>Nexus auth</h3><p>Sign in once. <code class="ic">wwpd</code> picks up the stored key, or set <code class="ic">WWPD_API_KEY</code>.</p></div>
-            <div class="cmd"><code>nexus login</code><button class="copy" type="button" data-copy="nexus login" aria-label="Copy auth command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg><span>Copy</span></button></div>
-          </li>
-          <li class="qs__item">
-            <span class="qs__n">3</span>
-            <div class="qs__text"><h3>Run autopilot</h3><p>Claude Code in a real PTY, with hands-free next prompts.</p></div>
-            <div class="cmd"><code>wwpd run --auto --persona poteto -- claude</code><button class="copy" type="button" data-copy="wwpd run --auto --persona poteto -- claude" aria-label="Copy run command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg><span>Copy</span></button></div>
-          </li>
-          <li class="qs__item">
-            <span class="qs__n">4</span>
-            <div class="qs__text"><h3>Spawn a fleet</h3><p>Parallel personas in tmux, plus a live Nexus feed pane.</p></div>
-            <div class="cmd"><code>wwpd fleet --personas poteto,xqc -- claude</code><button class="copy" type="button" data-copy="wwpd fleet --personas poteto,xqc -- claude" aria-label="Copy fleet command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg><span>Copy</span></button></div>
-          </li>
-          <li class="qs__item">
-            <span class="qs__n">5</span>
-            <div class="qs__text"><h3>Benchmark</h3><p>Top-1/top-3 accuracy, gate audit and latency, with denominators.</p></div>
-            <div class="cmd"><code>wwpd bench --persona poteto --model auto</code><button class="copy" type="button" data-copy="wwpd bench --persona poteto --model auto" aria-label="Copy benchmark command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg><span>Copy</span></button></div>
-          </li>
-        </ol>
-      </div>
-    </section>
-
-    <!-- ───────────────────────── CTA ───────────────────────── -->
-    <section class="cta">
-      <div class="wrap cta__inner">
-        <div class="cta__avatars" aria-hidden="true">
-          <img src="assets/poteto-avatar.png" alt="" width="56" height="56" class="av">
-          <img src="assets/xqc-pfp.jpg" alt="" width="56" height="56" class="av">
-        </div>
-        <h2>Take your hands off the keyboard.</h2>
-        <p>Let a persona you trust drive the next turn, and stay one keypress from taking over.</p>
-        <div class="hero__actions hero__actions--center">
-          <a class="btn btn--light" href="https://github.com/guzus/wwpd" target="_blank" rel="noopener"><img src="assets/logos/github.svg" alt="" width="18" height="18"> github.com/guzus/wwpd</a>
-          <a class="btn btn--outline-light" href="#simulator">Replay the simulator</a>
+        <div class="qs-box">
+          <div class="qs-box__head">
+            <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="qs-box__title">quickstart</span>
+            <button class="copy" type="button" data-copy="cargo install --git https://github.com/guzus/wwpd&#10;nexus login&#10;wwpd fleet --personas poteto,xqc -- claude" aria-label="Copy all commands">
+              <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+              <span>Copy all</span>
+            </button>
+          </div>
+          <ol class="qs-lines">
+            <li>
+              <span class="qs-lines__comment"># 1. Install the Rust binary</span>
+              <div class="qs-lines__row">
+                <code>cargo install --git https://github.com/guzus/wwpd</code>
+                <button class="copy copy--icon" type="button" data-copy="cargo install --git https://github.com/guzus/wwpd" aria-label="Copy install command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg></button>
+              </div>
+            </li>
+            <li>
+              <span class="qs-lines__comment"># 2. Zero-config Fireworks Nexus auth</span>
+              <div class="qs-lines__row">
+                <code>nexus login</code>
+                <button class="copy copy--icon" type="button" data-copy="nexus login" aria-label="Copy nexus login"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg></button>
+              </div>
+            </li>
+            <li>
+              <span class="qs-lines__comment"># 3. Launch autopilot fleet in tmux</span>
+              <div class="qs-lines__row">
+                <code>wwpd fleet --personas poteto,xqc -- claude</code>
+                <button class="copy copy--icon" type="button" data-copy="wwpd fleet --personas poteto,xqc -- claude" aria-label="Copy fleet command"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="9" height="9" rx="2"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg></button>
+              </div>
+            </li>
+          </ol>
         </div>
       </div>
     </section>
@@ -433,7 +303,7 @@
     <div class="wrap foot__inner">
       <div class="foot__brand">
         <a class="brand" href="#top"><img class="brand__logo" src="assets/logo.svg?v=3" alt="" width="30" height="30"><span class="brand__word">wwpd</span></a>
-        <p>What Would Poteto Do. MIT License © 2026 guzus.<br>Built for the Fireworks Ultra-fast Buildathon #2.</p>
+        <p>What Would Poteto Do · MIT License © 2026 guzus</p>
       </div>
       <ul class="logos logos--foot">
         <li><img src="assets/logos/fireworks.png" alt="" width="18" height="18"> Fireworks Nexus</li>
@@ -442,12 +312,10 @@
         <li><img src="assets/logos/rust.svg" alt="" width="18" height="18"> Rust</li>
       </ul>
       <div class="foot__links">
-        <a href="https://github.com/guzus/wwpd" target="_blank" rel="noopener"><img src="assets/logos/github.svg" alt="" width="16" height="16"> Source</a>
-        <a href="https://github.com/guzus/wwpd/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
-        <a href="#top">Back to top ↑</a>
+        <a href="https://github.com/guzus/wwpd" target="_blank" rel="noopener"><img src="assets/logos/github.svg" alt="" width="16" height="16"> GitHub</a>
+        <a href="https://github.com/guzus/wwpd/blob/main/LICENSE" target="_blank" rel="noopener">MIT</a>
       </div>
     </div>
-    <p class="wrap foot__fine">Quotes are verbatim excerpts from public posts by @poteto and public xQc stream transcripts, trimmed and linked to their source. wwpd isn’t affiliated with or endorsed by either creator.</p>
   </footer>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
