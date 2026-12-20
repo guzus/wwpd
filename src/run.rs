@@ -1361,14 +1361,21 @@ fn append_log(log_file: &mut Option<File>, event: &AuditEvent) {
     }
 }
 
+/// Convert `\n` line endings to `\r\n` for terminals in raw mode, where
+/// `ONLCR` is disabled and bare `\n` moves down without returning to column 0.
+fn format_raw_terminal_text(text: &str) -> String {
+    text.replace('\n', "\r\n")
+}
+
 fn emit_notice(out: &mut dyn Write, text: &str) {
-    let text = pty::sanitize_for_display(text);
+    let text = format_raw_terminal_text(&pty::sanitize_for_display(text));
     let _ = write!(out, "\r\n{text}\r\n");
     let _ = out.flush();
 }
 
 fn emit_banner(state: &AutopilotState, out: &mut dyn Write, color: bool) {
     if let Some(banner) = render_banner(state, Instant::now(), color) {
+        let banner = format_raw_terminal_text(&banner);
         let _ = write!(out, "\r\n{banner}\r\n");
         let _ = out.flush();
     }
@@ -1416,10 +1423,16 @@ fn execute_actions(
                 }
                 match prepare_injection(&text) {
                     Ok(clean) => {
-                        let line = format!("{clean}\r");
+                        // Send the text and submit key separately: some Ink/TUI
+                        // prompts treat text + `\r` arriving in one `read()`
+                        // chunk as a paste instead of a submit.
                         let written = writer
-                            .write_all(line.as_bytes())
-                            .and_then(|_| writer.flush());
+                            .write_all(clean.as_bytes())
+                            .and_then(|_| writer.flush())
+                            .and_then(|_| {
+                                thread::sleep(Duration::from_millis(60));
+                                writer.write_all(b"\r").and_then(|_| writer.flush())
+                            });
                         match written {
                             Ok(()) => {
                                 if auto {
@@ -1464,11 +1477,8 @@ fn execute_actions(
                 }
             }
             Action::DryRun { text } => {
-                let _ = write!(
-                    out,
-                    "\r\n[WWPD DRY-RUN] would auto-send: {}\r\n",
-                    pty::sanitize_for_display(&text)
-                );
+                let text = format_raw_terminal_text(&pty::sanitize_for_display(&text));
+                let _ = write!(out, "\r\n[WWPD DRY-RUN] would auto-send: {text}\r\n");
                 let _ = out.flush();
             }
             Action::RenderBanner => {
@@ -3006,6 +3016,15 @@ mod tests {
         assert!(!banner.contains('\u{1b}'), "{banner}");
         assert!(banner.contains("Show me the diff."), "{banner}");
         assert!(banner.contains("evil-model"), "{banner}");
+    }
+
+    #[test]
+    fn format_raw_terminal_text_converts_lf_to_crlf() {
+        assert_eq!(
+            format_raw_terminal_text("╭─ box\n│ line\n╰─ end"),
+            "╭─ box\r\n│ line\r\n╰─ end"
+        );
+        assert_eq!(format_raw_terminal_text("single line"), "single line");
     }
 
     #[test]
