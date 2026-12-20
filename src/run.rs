@@ -25,7 +25,7 @@ use crate::cli::{RunArgs, SuggestArgs};
 use crate::error::AppError;
 use crate::pty::{self, RawModeGuard, SpawnedPty};
 use crate::retrieval;
-use crate::safety::{GateStatus, RiskCategory, RiskVerdict};
+use crate::safety::{self, validate_injectable_prompt, GateStatus, RiskCategory, RiskVerdict};
 use crate::suggest::{self, Mode, PredictionEngine, SuggestContext, SuggestOutput, Suggestion};
 use crate::transcript;
 
@@ -93,6 +93,8 @@ pub enum Phase {
     ReadySafe {
         deadline: Option<Instant>,
         data: PredictionData,
+        context_hash: u64,
+        input_gen: u64,
     },
     BlockedHold {
         data: PredictionData,
@@ -106,6 +108,8 @@ pub enum Key {
     CtrlP,
     CtrlG,
     CtrlY,
+    CtrlC,
+    CtrlU,
     Esc,
     Enter,
     Other,
@@ -191,6 +195,9 @@ pub struct AutopilotState {
     last_context_hash: Option<u64>,
     last_top_prompt: Option<String>,
     disengage_reason: Option<String>,
+    user_composing: bool,
+    input_gen: u64,
+    input_available: bool,
 }
 
 impl AutopilotState {
@@ -211,6 +218,35 @@ impl AutopilotState {
             last_context_hash: None,
             last_top_prompt: None,
             disengage_reason: None,
+            user_composing: false,
+            input_gen: 0,
+            input_available: true,
+        }
+    }
+
+    /// Monotonic generation counter bumped on every user input event.
+    pub fn input_gen(&self) -> u64 {
+        self.input_gen
+    }
+
+    /// True while the user is composing input (typing/pasting) until Enter,
+    /// Ctrl+C, or Ctrl+U.
+    pub fn user_composing(&self) -> bool {
+        self.user_composing
+    }
+
+    /// Centralized auto-send budget check used for timer expiry and
+    /// Enter-during-countdown.
+    pub fn can_auto_send(&self) -> bool {
+        self.autopilot_enabled && self.auto_turns < self.max_auto_turns
+    }
+
+    /// Record a successful auto-send after the PTY write has succeeded.
+    pub fn record_auto_sent(&mut self, text: String) -> AuditEvent {
+        self.auto_turns += 1;
+        AuditEvent::AutoSent {
+            text,
+            auto_turns: self.auto_turns,
         }
     }
 
@@ -311,6 +347,8 @@ impl AutopilotState {
             self.phase = Phase::ReadySafe {
                 deadline: None,
                 data,
+                context_hash,
+                input_gen: self.input_gen,
             };
             actions.push(Action::RenderBanner);
             return actions;
@@ -318,7 +356,7 @@ impl AutopilotState {
 
         let mut deadline = None;
         if self.autopilot_enabled {
-            if self.auto_turns >= self.max_auto_turns {
+            if !self.can_auto_send() {
                 let reason = format!(
                     "auto-turn budget reached ({}/{})",
                     self.auto_turns, self.max_auto_turns
@@ -326,23 +364,30 @@ impl AutopilotState {
                 self.autopilot_enabled = false;
                 self.disengage_reason = Some(reason.clone());
                 actions.push(Action::Log(AuditEvent::Disengaged { reason }));
-            } else {
+            } else if !self.user_composing {
                 deadline = Some(now + self.auto_delay);
             }
         }
-        self.phase = Phase::ReadySafe { deadline, data };
+        self.phase = Phase::ReadySafe {
+            deadline,
+            data,
+            context_hash,
+            input_gen: self.input_gen,
+        };
         actions.push(Action::RenderBanner);
         actions
     }
 
     /// Advance timers. Injects the top `[SAFE]` prompt when the countdown
-    /// expires with autopilot still engaged.
+    /// expires with autopilot still engaged, the auto-turn budget remaining,
+    /// and the input generation unchanged.
     pub fn tick(&mut self, now: Instant) -> Vec<Action> {
-        let deadline = match &self.phase {
+        let (deadline, ready_input_gen) = match &self.phase {
             Phase::ReadySafe {
                 deadline: Some(deadline),
+                input_gen,
                 ..
-            } => *deadline,
+            } => (*deadline, *input_gen),
             _ => return Vec::new(),
         };
         if now < deadline {
@@ -350,6 +395,14 @@ impl AutopilotState {
         }
 
         let mut actions = Vec::new();
+        if ready_input_gen != self.input_gen {
+            self.phase = Phase::Idle;
+            actions.push(Action::Log(AuditEvent::AutoCanceled {
+                reason: "user input changed".to_owned(),
+            }));
+            actions.push(Action::RenderBanner);
+            return actions;
+        }
         if !self.autopilot_enabled {
             if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
                 *deadline = None;
@@ -357,17 +410,23 @@ impl AutopilotState {
             actions.push(Action::RenderBanner);
             return actions;
         }
-        if self.auto_turns >= self.max_auto_turns {
+        if !self.can_auto_send() {
             let reason = format!(
                 "auto-turn budget reached ({}/{})",
                 self.auto_turns, self.max_auto_turns
             );
             self.autopilot_enabled = false;
             self.disengage_reason = Some(reason.clone());
-            if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
-                *deadline = None;
-            }
+            self.phase = Phase::Idle;
             actions.push(Action::Log(AuditEvent::Disengaged { reason }));
+            actions.push(Action::RenderBanner);
+            return actions;
+        }
+        if self.user_composing {
+            self.phase = Phase::Idle;
+            actions.push(Action::Log(AuditEvent::AutoCanceled {
+                reason: "user is composing input".to_owned(),
+            }));
             actions.push(Action::RenderBanner);
             return actions;
         }
@@ -389,11 +448,8 @@ impl AutopilotState {
             actions.push(Action::Log(AuditEvent::DryRun { text: text.clone() }));
             actions.push(Action::DryRun { text });
         } else {
-            self.auto_turns += 1;
-            actions.push(Action::Log(AuditEvent::AutoSent {
-                text: text.clone(),
-                auto_turns: self.auto_turns,
-            }));
+            // AutoSent logging and auto_turns increment happen only after the
+            // PTY write succeeds in `execute_actions`.
             actions.push(Action::Inject { text, auto: true });
         }
         actions.push(Action::RenderBanner);
@@ -406,10 +462,137 @@ impl AutopilotState {
             Key::CtrlP => self.on_ctrl_p(now),
             Key::CtrlG => self.on_ctrl_g(),
             Key::CtrlY => self.on_ctrl_y(),
+            Key::CtrlC | Key::CtrlU => self.on_user_input(false, "user keystroke"),
             Key::Esc => self.on_esc(),
             Key::Enter => self.on_enter(),
             Key::Other => self.on_other_key(),
         }
+    }
+
+    /// Handle a bracketed paste as user input (cancels pending suggestions and
+    /// suspends automatic predictions until Enter/Ctrl+C/Ctrl+U).
+    pub fn on_paste(&mut self) -> KeyOutcome {
+        self.on_user_input(true, "user paste")
+    }
+
+    /// Invalidate a pending countdown/suggestion when substantive PTY output
+    /// arrives from the child.
+    pub fn on_substantive_output(&mut self) -> Vec<Action> {
+        if matches!(&self.phase, Phase::ReadySafe { .. }) {
+            let was_countdown = matches!(
+                &self.phase,
+                Phase::ReadySafe {
+                    deadline: Some(_),
+                    ..
+                }
+            );
+            self.phase = Phase::Idle;
+            let mut actions = Vec::new();
+            if was_countdown {
+                actions.push(Action::Log(AuditEvent::AutoCanceled {
+                    reason: "new PTY output".to_owned(),
+                }));
+            }
+            actions.push(Action::RenderBanner);
+            return actions;
+        }
+        Vec::new()
+    }
+
+    /// Disengage autopilot when the input-reader thread disconnects so
+    /// autopilot cannot run unattended without user cancelability.
+    pub fn on_input_disconnected(&mut self) -> Vec<Action> {
+        self.input_available = false;
+        let was_countdown = matches!(
+            &self.phase,
+            Phase::ReadySafe {
+                deadline: Some(_),
+                ..
+            }
+        );
+        if matches!(
+            &self.phase,
+            Phase::ReadySafe { .. } | Phase::Predicting { .. }
+        ) {
+            self.phase = Phase::Idle;
+        }
+        let mut actions = Vec::new();
+        if self.autopilot_enabled {
+            let reason = "input reader disconnected".to_owned();
+            self.autopilot_enabled = false;
+            self.disengage_reason = Some(reason.clone());
+            actions.push(Action::Log(AuditEvent::Disengaged { reason }));
+        }
+        if was_countdown {
+            actions.push(Action::Log(AuditEvent::AutoCanceled {
+                reason: "input reader disconnected".to_owned(),
+            }));
+        }
+        actions.push(Action::Notice(
+            "Input reader disconnected — autopilot disengaged for safety.".to_owned(),
+        ));
+        actions.push(Action::RenderBanner);
+        actions
+    }
+
+    /// Disengage autopilot and refuse automatic binding when more than one
+    /// Claude session updated concurrently.
+    pub fn on_ambiguous_sessions(&mut self) -> Vec<Action> {
+        let reason =
+            "ambiguous concurrent Claude sessions; pass --session <path> to bind".to_owned();
+        let was_enabled = self.autopilot_enabled;
+        self.autopilot_enabled = false;
+        self.disengage_reason = Some(reason.clone());
+        if matches!(
+            &self.phase,
+            Phase::ReadySafe { .. } | Phase::Predicting { .. }
+        ) {
+            self.phase = Phase::Idle;
+        }
+        let mut actions = Vec::new();
+        if was_enabled {
+            actions.push(Action::Log(AuditEvent::Disengaged {
+                reason: reason.clone(),
+            }));
+        }
+        actions.push(Action::Notice(reason));
+        actions.push(Action::RenderBanner);
+        actions
+    }
+
+    /// Verify the ready suggestion's input generation and context hash still
+    /// match before an injection tick; invalidate the stale suggestion if not.
+    pub fn invalidate_if_stale(&mut self, current_hash: Option<u64>) -> Vec<Action> {
+        let stale = match &self.phase {
+            Phase::ReadySafe {
+                context_hash,
+                input_gen,
+                ..
+            } => {
+                *input_gen != self.input_gen
+                    || current_hash.is_some_and(|hash| hash != *context_hash)
+            }
+            _ => false,
+        };
+        if !stale {
+            return Vec::new();
+        }
+        let was_countdown = matches!(
+            &self.phase,
+            Phase::ReadySafe {
+                deadline: Some(_),
+                ..
+            }
+        );
+        self.phase = Phase::Idle;
+        let mut actions = Vec::new();
+        if was_countdown {
+            actions.push(Action::Log(AuditEvent::AutoCanceled {
+                reason: "context changed".to_owned(),
+            }));
+        }
+        actions.push(Action::RenderBanner);
+        actions
     }
 
     fn on_ctrl_p(&mut self, now: Instant) -> KeyOutcome {
@@ -422,6 +605,31 @@ impl AutopilotState {
                         "Autopilot cannot re-engage while [HOLD] is active. Press Ctrl+Y to dismiss."
                             .to_owned(),
                     ),
+                    Action::RenderBanner,
+                ],
+            };
+        }
+        if !self.input_available {
+            return KeyOutcome {
+                consumed: true,
+                forward: false,
+                actions: vec![
+                    Action::Notice(
+                        "Autopilot cannot engage: input reader is disconnected.".to_owned(),
+                    ),
+                    Action::RenderBanner,
+                ],
+            };
+        }
+        if !self.autopilot_enabled && self.auto_turns >= self.max_auto_turns {
+            return KeyOutcome {
+                consumed: true,
+                forward: false,
+                actions: vec![
+                    Action::Notice(format!(
+                        "Autopilot cannot re-engage: auto-turn budget exhausted ({}/{}).",
+                        self.auto_turns, self.max_auto_turns
+                    )),
                     Action::RenderBanner,
                 ],
             };
@@ -439,8 +647,17 @@ impl AutopilotState {
             self.disengage_reason = None;
             self.last_context_hash = None;
             self.last_top_prompt = None;
-            if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
-                *deadline = Some(now + self.auto_delay);
+            let user_composing = self.user_composing;
+            let can_send = self.can_auto_send();
+            let delay = self.auto_delay;
+            if let Phase::ReadySafe {
+                deadline,
+                input_gen,
+                ..
+            } = &mut self.phase
+            {
+                *deadline = (can_send && !user_composing).then_some(now + delay);
+                *input_gen = self.input_gen;
             }
         } else {
             if was_countdown {
@@ -535,9 +752,9 @@ impl AutopilotState {
                 ..
             }
         ) {
-            if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
-                *deadline = None;
-            }
+            // Cancel the countdown and clear the suggestion.
+            self.phase = Phase::Idle;
+            self.input_gen = self.input_gen.wrapping_add(1);
             return KeyOutcome {
                 consumed: true,
                 forward: false,
@@ -549,12 +766,7 @@ impl AutopilotState {
                 ],
             };
         }
-        self.invalidate_predicting_on_user_input();
-        KeyOutcome {
-            consumed: false,
-            forward: true,
-            actions: Vec::new(),
-        }
+        self.on_user_input(true, "user keystroke")
     }
 
     fn on_enter(&mut self) -> KeyOutcome {
@@ -571,7 +783,32 @@ impl AutopilotState {
                 _ => None,
             };
             if let Some(text) = top {
+                if !self.can_auto_send() {
+                    self.phase = Phase::Idle;
+                    let mut actions = Vec::new();
+                    if self.auto_turns >= self.max_auto_turns {
+                        let reason = format!(
+                            "auto-turn budget reached ({}/{})",
+                            self.auto_turns, self.max_auto_turns
+                        );
+                        self.autopilot_enabled = false;
+                        self.disengage_reason = Some(reason.clone());
+                        actions.push(Action::Log(AuditEvent::Disengaged { reason }));
+                        actions.push(Action::Notice(format!(
+                            "Autopilot cannot send: auto-turn budget exhausted ({}/{}).",
+                            self.auto_turns, self.max_auto_turns
+                        )));
+                    }
+                    actions.push(Action::RenderBanner);
+                    return KeyOutcome {
+                        consumed: true,
+                        forward: false,
+                        actions,
+                    };
+                }
                 self.phase = Phase::Idle;
+                self.input_gen = self.input_gen.wrapping_add(1);
+                self.user_composing = false;
                 let actions = if self.dry_run {
                     vec![
                         Action::Log(AuditEvent::DryRun { text: text.clone() }),
@@ -579,15 +816,7 @@ impl AutopilotState {
                         Action::RenderBanner,
                     ]
                 } else {
-                    self.auto_turns += 1;
-                    vec![
-                        Action::Log(AuditEvent::AutoSent {
-                            text: text.clone(),
-                            auto_turns: self.auto_turns,
-                        }),
-                        Action::Inject { text, auto: true },
-                        Action::RenderBanner,
-                    ]
+                    vec![Action::Inject { text, auto: true }, Action::RenderBanner]
                 };
                 return KeyOutcome {
                     consumed: true,
@@ -595,24 +824,21 @@ impl AutopilotState {
                     actions,
                 };
             }
-            if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
-                *deadline = None;
-            }
+            self.phase = Phase::Idle;
             return KeyOutcome {
                 consumed: true,
                 forward: false,
                 actions: vec![Action::RenderBanner],
             };
         }
-        self.invalidate_predicting_on_user_input();
-        KeyOutcome {
-            consumed: false,
-            forward: true,
-            actions: Vec::new(),
-        }
+        self.on_user_input(false, "user keystroke")
     }
 
     fn on_other_key(&mut self) -> KeyOutcome {
+        self.on_user_input(true, "user keystroke")
+    }
+
+    fn on_user_input(&mut self, composing: bool, reason: &'static str) -> KeyOutcome {
         let was_countdown = matches!(
             &self.phase,
             Phase::ReadySafe {
@@ -620,32 +846,28 @@ impl AutopilotState {
                 ..
             }
         );
-        if was_countdown {
-            if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
-                *deadline = None;
-            }
-            return KeyOutcome {
-                consumed: false,
-                forward: true,
-                actions: vec![
-                    Action::Log(AuditEvent::AutoCanceled {
-                        reason: "user keystroke".to_owned(),
-                    }),
-                    Action::RenderBanner,
-                ],
-            };
+        let had_pending = matches!(
+            &self.phase,
+            Phase::ReadySafe { .. } | Phase::Predicting { .. }
+        );
+        if had_pending {
+            self.phase = Phase::Idle;
         }
-        self.invalidate_predicting_on_user_input();
+        self.input_gen = self.input_gen.wrapping_add(1);
+        self.user_composing = composing;
+        let mut actions = Vec::new();
+        if was_countdown {
+            actions.push(Action::Log(AuditEvent::AutoCanceled {
+                reason: reason.to_owned(),
+            }));
+        }
+        if had_pending {
+            actions.push(Action::RenderBanner);
+        }
         KeyOutcome {
             consumed: false,
             forward: true,
-            actions: Vec::new(),
-        }
-    }
-
-    fn invalidate_predicting_on_user_input(&mut self) {
-        if matches!(self.phase, Phase::Predicting { .. }) {
-            self.phase = Phase::Idle;
+            actions,
         }
     }
 }
@@ -689,7 +911,7 @@ pub fn render_banner(state: &AutopilotState, now: Instant, color: bool) -> Optio
             lines.push("╰──────────────────────────────────────────────────────────".to_owned());
             Some(lines.join("\n"))
         }
-        Phase::ReadySafe { deadline, data } => {
+        Phase::ReadySafe { deadline, data, .. } => {
             let mut lines = Vec::new();
             let status = if state.autopilot_enabled { "ON" } else { "OFF" };
             let header = format!(
@@ -759,6 +981,8 @@ fn map_key(event: &KeyEvent) -> Key {
                 'p' => return Key::CtrlP,
                 'g' => return Key::CtrlG,
                 'y' => return Key::CtrlY,
+                'c' => return Key::CtrlC,
+                'u' => return Key::CtrlU,
                 _ => {}
             }
         }
@@ -772,36 +996,117 @@ fn map_key(event: &KeyEvent) -> Key {
 
 enum InputMsg {
     Key(KeyEvent),
+    Paste(String),
     Resize(u16, u16),
+    Disconnected,
 }
 
-/// Find the newest main-session transcript modified at or after `since`.
-fn find_updated_session(history_dir: &Path, since: SystemTime) -> Option<PathBuf> {
-    transcript::session_files(history_dir)
-        .into_iter()
-        .filter_map(|path| {
-            let modified = transcript::modified_time(&path)?;
-            (modified >= since).then_some((modified, path))
+/// Find all main-session transcripts modified at or after `since` whose
+/// recorded working directory matches `cwd` (directly or via the Claude
+/// project directory encoding).
+fn find_updated_sessions(
+    history_dir: &Path,
+    since: SystemTime,
+    cwd: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(cwd) = cwd else {
+        return Vec::new();
+    };
+    let mut matches: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for path in transcript::session_files(history_dir) {
+        let Some(modified) = transcript::modified_time(&path) else {
+            continue;
+        };
+        if modified < since {
+            continue;
+        }
+        let Ok(parsed) = transcript::parse_transcript_file(&path) else {
+            continue;
+        };
+        if session_matches_cwd(&path, &parsed, cwd) {
+            matches.push((modified, path));
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().map(|(_, path)| path).collect()
+}
+
+fn session_matches_cwd(path: &Path, parsed: &transcript::Transcript, cwd: &Path) -> bool {
+    if let Some(session_cwd) = parsed.cwd.as_deref() {
+        let session_cwd = Path::new(session_cwd);
+        if session_cwd == cwd {
+            return true;
+        }
+        if let (Ok(session_canon), Ok(cwd_canon)) = (
+            std::fs::canonicalize(session_cwd),
+            std::fs::canonicalize(cwd),
+        ) {
+            if session_canon == cwd_canon {
+                return true;
+            }
+        }
+    }
+    let Some(parent_name) = path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let Some(cwd_str) = cwd.to_str() else {
+        return false;
+    };
+    project_dir_encodes_cwd(parent_name, cwd_str)
+}
+
+fn project_dir_encodes_cwd(dir_name: &str, cwd: &str) -> bool {
+    let trimmed = cwd.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let encoded: String = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, path)| path)
+        .collect();
+    dir_name.eq_ignore_ascii_case(&encoded)
 }
 
-/// True when the last entry in a Claude JSONL transcript is a completed
-/// assistant reply (assistant text with no pending tool call).
+/// True when the last conversational (`user`/`assistant`) entry in a Claude
+/// JSONL transcript is a completed assistant reply (assistant text with no
+/// pending tool call). Trailing metadata entries such as `system`,
+/// `last-prompt`, `cost-state`, `api-request-route`, `attachment`, `summary`,
+/// and `progress` are skipped.
 fn turn_completed(path: &Path) -> bool {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return false;
     };
-    let Some(last_line) = contents.lines().rev().find(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    let Ok(entry) = serde_json::from_str::<Value>(last_line) else {
-        return false;
-    };
-    if entry.get("type").and_then(Value::as_str) != Some("assistant") {
-        return false;
+    for line in contents.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(kind) = entry.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "assistant" => return assistant_entry_completed(&entry),
+            "user" => return false,
+            _ => continue,
+        }
     }
+    false
+}
+
+fn assistant_entry_completed(entry: &Value) -> bool {
     let Some(message) = entry.get("message") else {
         return false;
     };
@@ -837,7 +1142,7 @@ fn turn_completed(path: &Path) -> bool {
 }
 
 fn can_start_prediction(state: &AutopilotState) -> bool {
-    matches!(state.phase(), Phase::Idle | Phase::ReadySafe { .. })
+    !state.user_composing() && matches!(state.phase(), Phase::Idle | Phase::ReadySafe { .. })
 }
 
 fn start_prediction(
@@ -846,7 +1151,7 @@ fn start_prediction(
     pending: &mut Option<(u64, u64)>,
     pred_tx: &Sender<(u64, u64, SuggestContext)>,
     context: SuggestContext,
-) -> Vec<Action> {
+) -> (Vec<Action>, u64) {
     let mut actions = Vec::new();
     if matches!(
         state.phase(),
@@ -868,12 +1173,49 @@ fn start_prediction(
     *pending = Some((*generation, context_hash));
     actions.extend(state.begin_prediction(context_hash));
     let _ = pred_tx.send((*generation, context_hash, context));
-    actions
+    (actions, context_hash)
+}
+
+/// Validate and re-gate the exact payload immediately before any PTY write.
+fn prepare_injection(raw: &str) -> Result<String, String> {
+    let clean =
+        validate_injectable_prompt(raw).map_err(|reason| format!("injection refused: {reason}"))?;
+    let verdict = safety::evaluate_deterministic("", &[clean.as_str()]);
+    if verdict.is_hold() {
+        let detail = if verdict.reasons.is_empty() {
+            "risk gate returned [HOLD]".to_owned()
+        } else {
+            format!("risk gate returned [HOLD]: {}", verdict.reasons.join("; "))
+        };
+        return Err(format!("injection refused: {detail}"));
+    }
+    Ok(clean)
+}
+
+fn append_log(log_file: &mut Option<File>, event: &AuditEvent) {
+    if let Some(file) = log_file.as_mut() {
+        if let Ok(line) = serde_json::to_string(event) {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
+}
+
+fn emit_notice(out: &mut dyn Write, text: &str) {
+    let _ = write!(out, "\r\n{text}\r\n");
+    let _ = out.flush();
+}
+
+fn emit_banner(state: &AutopilotState, out: &mut dyn Write, color: bool) {
+    if let Some(banner) = render_banner(state, Instant::now(), color) {
+        let _ = write!(out, "\r\n{banner}\r\n");
+        let _ = out.flush();
+    }
 }
 
 fn execute_actions(
     actions: Vec<Action>,
-    state: &AutopilotState,
+    state: &mut AutopilotState,
     writer: &mut dyn Write,
     out: &mut dyn Write,
     log_file: &mut Option<File>,
@@ -881,35 +1223,85 @@ fn execute_actions(
 ) {
     for action in actions {
         match action {
-            Action::Inject { text, .. } => {
-                let line = format!("{text}\r");
-                let _ = writer.write_all(line.as_bytes());
-                let _ = writer.flush();
-            }
+            Action::Inject { text, auto } => match prepare_injection(&text) {
+                Ok(clean) => {
+                    let line = format!("{clean}\r");
+                    let written = writer
+                        .write_all(line.as_bytes())
+                        .and_then(|_| writer.flush());
+                    match written {
+                        Ok(()) => {
+                            if auto {
+                                let event = state.record_auto_sent(clean);
+                                append_log(log_file, &event);
+                            }
+                        }
+                        Err(error) => {
+                            let reason = format!("PTY write failed: {error}");
+                            state.autopilot_enabled = false;
+                            state.disengage_reason = Some(reason.clone());
+                            state.phase = Phase::Idle;
+                            append_log(
+                                log_file,
+                                &AuditEvent::Disengaged {
+                                    reason: reason.clone(),
+                                },
+                            );
+                            emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
+                            emit_banner(state, out, color);
+                        }
+                    }
+                }
+                Err(reason) => {
+                    state.autopilot_enabled = false;
+                    state.disengage_reason = Some(reason.clone());
+                    if matches!(
+                        state.phase,
+                        Phase::ReadySafe { .. } | Phase::Predicting { .. }
+                    ) {
+                        state.phase = Phase::Idle;
+                    }
+                    append_log(
+                        log_file,
+                        &AuditEvent::Disengaged {
+                            reason: reason.clone(),
+                        },
+                    );
+                    emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
+                    emit_banner(state, out, color);
+                }
+            },
             Action::DryRun { text } => {
                 let _ = write!(out, "\r\n[WWPD DRY-RUN] would auto-send: {text}\r\n");
                 let _ = out.flush();
             }
             Action::RenderBanner => {
-                if let Some(banner) = render_banner(state, Instant::now(), color) {
-                    let _ = write!(out, "\r\n{banner}\r\n");
-                    let _ = out.flush();
-                }
+                emit_banner(state, out, color);
             }
             Action::Notice(text) => {
-                let _ = write!(out, "\r\n{text}\r\n");
-                let _ = out.flush();
+                emit_notice(out, &text);
             }
             Action::Log(event) => {
-                if let Some(file) = log_file.as_mut() {
-                    if let Ok(line) = serde_json::to_string(&event) {
-                        let _ = writeln!(file, "{line}");
-                        let _ = file.flush();
-                    }
-                }
+                append_log(log_file, &event);
             }
         }
     }
+}
+
+fn open_log_file(path: &Path) -> Result<File, AppError> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|source| {
+        AppError::io(
+            format!("could not open log file `{}`", path.display()),
+            source,
+        )
+    })
 }
 
 /// Execute `wwpd run`.
@@ -946,18 +1338,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     let auth_source = engine.auth_source().map(str::to_owned);
 
     let mut log_file = match &args.log_file {
-        Some(path) => Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|source| {
-                    AppError::io(
-                        format!("could not open log file `{}`", path.display()),
-                        source,
-                    )
-                })?,
-        ),
+        Some(path) => Some(open_log_file(path)?),
         None => None,
     };
 
@@ -966,6 +1347,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
         .clone()
         .or_else(retrieval::default_history_dir);
     let launch_time = SystemTime::now();
+    let launch_cwd = std::env::current_dir().ok();
     let explicit_session = args.session.clone();
     let mut session_path = explicit_session.clone();
 
@@ -1026,13 +1408,21 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                         break;
                     }
                 }
+                Ok(crossterm::event::Event::Paste(text)) => {
+                    if in_tx.send(InputMsg::Paste(text)).is_err() {
+                        break;
+                    }
+                }
                 Ok(crossterm::event::Event::Resize(cols, rows)) => {
                     if in_tx.send(InputMsg::Resize(cols, rows)).is_err() {
                         break;
                     }
                 }
                 Ok(_) => {}
-                Err(_) => break,
+                Err(_) => {
+                    let _ = in_tx.send(InputMsg::Disconnected);
+                    break;
+                }
             }
         });
     }
@@ -1049,12 +1439,15 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     );
     let mut generation: u64 = 0;
     let mut pending: Option<(u64, u64)> = None;
+    let mut current_context_hash: Option<u64> = None;
     let mut last_jsonl_sig: Option<u64> = None;
     let mut pty_raw: Vec<u8> = Vec::new();
     let mut last_output_at: Option<Instant> = None;
     let mut pty_output_dirty = false;
     let mut last_pty_hash: Option<u64> = None;
     let mut next_session_poll = Instant::now();
+    let mut session_binding_ambiguous = false;
+    let mut child_exit_code: Option<i32> = None;
 
     loop {
         let now = Instant::now();
@@ -1069,6 +1462,18 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             }
             last_output_at = Some(now);
             pty_output_dirty = true;
+            let chunk_text = String::from_utf8_lossy(&chunk);
+            if !pty::strip_ansi(&chunk_text).trim().is_empty() {
+                let stale = state.on_substantive_output();
+                execute_actions(
+                    stale,
+                    &mut state,
+                    writer.as_mut(),
+                    &mut out,
+                    &mut log_file,
+                    color,
+                );
+            }
         }
 
         while let Ok(message) = in_rx.try_recv() {
@@ -1094,7 +1499,33 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     }
                     execute_actions(
                         outcome.actions,
-                        &state,
+                        &mut state,
+                        writer.as_mut(),
+                        &mut out,
+                        &mut log_file,
+                        color,
+                    );
+                }
+                InputMsg::Paste(text) => {
+                    let outcome = state.on_paste();
+                    if outcome.forward {
+                        let _ = writer.write_all(text.as_bytes());
+                        let _ = writer.flush();
+                    }
+                    execute_actions(
+                        outcome.actions,
+                        &mut state,
+                        writer.as_mut(),
+                        &mut out,
+                        &mut log_file,
+                        color,
+                    );
+                }
+                InputMsg::Disconnected => {
+                    let actions = state.on_input_disconnected();
+                    execute_actions(
+                        actions,
+                        &mut state,
                         writer.as_mut(),
                         &mut out,
                         &mut log_file,
@@ -1115,7 +1546,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     let actions = state.prediction_ready(now, hash, data);
                     execute_actions(
                         actions,
-                        &state,
+                        &mut state,
                         writer.as_mut(),
                         &mut out,
                         &mut log_file,
@@ -1132,66 +1563,76 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             }
         }
 
-        let tick_actions = state.tick(now);
-        execute_actions(
-            tick_actions,
-            &state,
-            writer.as_mut(),
-            &mut out,
-            &mut log_file,
-            color,
-        );
-
+        // Poll session/transcript updates BEFORE calling `state.tick(now)` so a
+        // stale countdown cannot fire after the context has changed.
         if now >= next_session_poll {
             next_session_poll = now + SESSION_POLL;
 
-            if session_path.is_none() && explicit_session.is_none() {
+            if session_path.is_none() && explicit_session.is_none() && !session_binding_ambiguous {
                 if let Some(dir) = history_dir.as_deref() {
-                    if let Some(found) = find_updated_session(dir, launch_time) {
-                        session_path = Some(found);
+                    let matches = find_updated_sessions(dir, launch_time, launch_cwd.as_deref());
+                    match matches.len() {
+                        0 => {}
+                        1 => session_path = matches.into_iter().next(),
+                        _ => {
+                            session_binding_ambiguous = true;
+                            let actions = state.on_ambiguous_sessions();
+                            execute_actions(
+                                actions,
+                                &mut state,
+                                writer.as_mut(),
+                                &mut out,
+                                &mut log_file,
+                                color,
+                            );
+                        }
                     }
                 }
             }
 
             if let Some(path) = session_path.as_deref() {
-                if turn_completed(path) {
-                    if let Ok(parsed) = transcript::parse_transcript_file(path) {
-                        if let Some((turn_index, turn)) = parsed.current_turn() {
-                            if !turn.assistant_text.trim().is_empty() {
-                                if let Some(context) =
-                                    suggest::context_from_transcript_turn(path, &parsed, turn_index)
+                if let Ok(parsed) = transcript::parse_transcript_file(path) {
+                    if let Some((turn_index, turn)) = parsed.current_turn() {
+                        let turn_hash = transcript::stable_hash(&[
+                            "ctx",
+                            turn.user_prompt.as_str(),
+                            turn.assistant_text.as_str(),
+                        ]);
+                        current_context_hash = Some(turn_hash);
+                        if turn_completed(path) && !turn.assistant_text.trim().is_empty() {
+                            if let Some(context) =
+                                suggest::context_from_transcript_turn(path, &parsed, turn_index)
+                            {
+                                let signature = transcript::stable_hash(&[
+                                    "jsonl",
+                                    &turn_index.to_string(),
+                                    &context.assistant_text,
+                                ]);
+                                if last_jsonl_sig != Some(signature) && can_start_prediction(&state)
                                 {
-                                    let signature = transcript::stable_hash(&[
-                                        "jsonl",
-                                        &turn_index.to_string(),
-                                        &context.assistant_text,
-                                    ]);
-                                    if last_jsonl_sig != Some(signature)
-                                        && can_start_prediction(&state)
-                                    {
-                                        last_jsonl_sig = Some(signature);
-                                        let actions = start_prediction(
-                                            &mut state,
-                                            &mut generation,
-                                            &mut pending,
-                                            &pred_tx,
-                                            context,
-                                        );
-                                        execute_actions(
-                                            actions,
-                                            &state,
-                                            writer.as_mut(),
-                                            &mut out,
-                                            &mut log_file,
-                                            color,
-                                        );
-                                    }
+                                    last_jsonl_sig = Some(signature);
+                                    let (actions, hash) = start_prediction(
+                                        &mut state,
+                                        &mut generation,
+                                        &mut pending,
+                                        &pred_tx,
+                                        context,
+                                    );
+                                    current_context_hash = Some(hash);
+                                    execute_actions(
+                                        actions,
+                                        &mut state,
+                                        writer.as_mut(),
+                                        &mut out,
+                                        &mut log_file,
+                                        color,
+                                    );
                                 }
                             }
                         }
                     }
                 }
-            } else if can_start_prediction(&state) {
+            } else if !session_binding_ambiguous && can_start_prediction(&state) {
                 let idle = Duration::from_millis(args.idle_ms);
                 let settled = pty_output_dirty
                     && last_output_at
@@ -1217,16 +1658,17 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                 as_of: Some(Utc::now()),
                                 source_label: "pty".to_owned(),
                             };
-                            let actions = start_prediction(
+                            let (actions, hash) = start_prediction(
                                 &mut state,
                                 &mut generation,
                                 &mut pending,
                                 &pred_tx,
                                 context,
                             );
+                            current_context_hash = Some(hash);
                             execute_actions(
                                 actions,
-                                &state,
+                                &mut state,
                                 writer.as_mut(),
                                 &mut out,
                                 &mut log_file,
@@ -1238,12 +1680,38 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             }
         }
 
+        // Verify input generation + context hash remain unchanged at injection.
+        let stale_actions = state.invalidate_if_stale(current_context_hash);
+        execute_actions(
+            stale_actions,
+            &mut state,
+            writer.as_mut(),
+            &mut out,
+            &mut log_file,
+            color,
+        );
+
+        let tick_actions = state.tick(now);
+        execute_actions(
+            tick_actions,
+            &mut state,
+            writer.as_mut(),
+            &mut out,
+            &mut log_file,
+            color,
+        );
+
         match child.try_wait() {
-            Ok(Some(_status)) => {
+            Ok(Some(status)) => {
                 while let Ok(chunk) = out_rx.try_recv() {
                     let _ = out.write_all(&chunk);
                 }
                 let _ = out.flush();
+                if !status.success() {
+                    let raw_code = status.exit_code();
+                    let code = i32::try_from(raw_code).unwrap_or(1);
+                    child_exit_code = Some(if code == 0 { 1 } else { code });
+                }
                 break;
             }
             Ok(None) => {}
@@ -1254,6 +1722,9 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     }
 
     drop(_raw_guard);
+    if let Some(code) = child_exit_code {
+        return Err(AppError::ChildExit(code));
+    }
     Ok(())
 }
 
@@ -1342,12 +1813,20 @@ mod tests {
         assert!(actions.iter().any(
             |action| matches!(action, Action::Inject { text, auto: true } if text == "Show me the diff.")
         ));
-        assert_eq!(state.auto_turns(), 1);
+        // AutoSent logging and auto_turns increment happen only after the PTY
+        // write succeeds in execute_actions.
+        assert_eq!(state.auto_turns(), 0);
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::Log(AuditEvent::AutoSent { .. }))));
         assert_eq!(state.phase(), &Phase::Idle);
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::Log(AuditEvent::AutoSent { auto_turns: 1, .. })
-        )));
+
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+        assert_eq!(writer, b"Show me the diff.\r");
+        assert_eq!(state.auto_turns(), 1);
     }
 
     #[test]
@@ -1355,6 +1834,7 @@ mod tests {
         let now = Instant::now();
         let mut state = state_auto(1000, 8);
         ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let gen_before = state.input_gen();
 
         let outcome = state.on_key(now + Duration::from_millis(50), Key::Other);
         assert!(outcome.forward);
@@ -1363,13 +1843,25 @@ mod tests {
             .actions
             .iter()
             .any(|action| matches!(action, Action::Log(AuditEvent::AutoCanceled { .. }))));
-        assert!(matches!(
-            state.phase(),
-            Phase::ReadySafe { deadline: None, .. }
-        ));
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(state.user_composing());
+        assert_eq!(state.input_gen(), gen_before + 1);
         let later = state.tick(now + Duration::from_secs(5));
         assert!(later.is_empty());
         assert_eq!(state.auto_turns(), 0);
+
+        // Enter clears composing.
+        let enter = state.on_key(now + Duration::from_millis(60), Key::Enter);
+        assert!(enter.forward);
+        assert!(!state.user_composing());
+        // Ctrl+C and Ctrl+U also clear composing.
+        state.on_key(now, Key::Other);
+        assert!(state.user_composing());
+        state.on_key(now, Key::CtrlC);
+        assert!(!state.user_composing());
+        state.on_key(now, Key::Other);
+        state.on_key(now, Key::CtrlU);
+        assert!(!state.user_composing());
     }
 
     #[test]
@@ -1380,10 +1872,8 @@ mod tests {
         let esc = state.on_key(now + Duration::from_millis(10), Key::Esc);
         assert!(esc.consumed);
         assert!(!esc.forward);
-        assert!(matches!(
-            state.phase(),
-            Phase::ReadySafe { deadline: None, .. }
-        ));
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(render_banner(&state, now, false).is_none());
 
         let mut state = state_auto(1000, 8);
         ready(&mut state, now, 2, safe_data("Show me the diff."));
@@ -1394,8 +1884,19 @@ mod tests {
             .actions
             .iter()
             .any(|action| matches!(action, Action::Inject { text, auto: true } if text == "Show me the diff.")));
-        assert_eq!(state.auto_turns(), 1);
         assert_eq!(state.phase(), &Phase::Idle);
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(
+            enter.actions,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+        );
+        assert_eq!(state.auto_turns(), 1);
     }
 
     #[test]
@@ -1475,6 +1976,10 @@ mod tests {
         ready(&mut state, now, 1, safe_data("First prompt."));
         let first = state.tick(now + Duration::from_millis(100));
         assert!(first.iter().any(|a| matches!(a, Action::Inject { .. })));
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(first, &mut state, &mut writer, &mut out, &mut log, false);
         assert_eq!(state.auto_turns(), 1);
 
         let actions = ready(
@@ -1615,5 +2120,359 @@ mod tests {
         assert!(banner.contains("Show me the diff."));
         assert!(banner.contains("auto-send in 2.1s"));
         assert!(!banner.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn injection_is_revalidated_before_any_pty_write() {
+        for payload in [
+            "Show me the diff.\nrm -rf /",
+            "Show me the diff.\u{1b}[31m",
+            "Deploy the service to production.",
+            "git push --force origin main",
+        ] {
+            let now = Instant::now();
+            let mut state = state_auto(100, 8);
+            let data = safe_data(payload);
+            ready(&mut state, now, 1, data);
+            let actions = state.tick(now + Duration::from_millis(100));
+            assert!(
+                actions
+                    .iter()
+                    .any(|action| matches!(action, Action::Inject { .. })),
+                "tick should attempt injection for {payload:?}"
+            );
+            let mut writer = Vec::new();
+            let mut out = Vec::new();
+            let mut log = None;
+            execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+            assert!(writer.is_empty(), "payload must not reach PTY: {payload:?}");
+            assert_eq!(state.auto_turns(), 0);
+            assert!(!state.autopilot_enabled());
+            assert!(state.disengage_reason().is_some());
+            let notice = String::from_utf8_lossy(&out);
+            assert!(
+                notice.contains("injection refused"),
+                "missing refusal notice for {payload:?}: {notice}"
+            );
+        }
+
+        // Manual Ctrl+G is also revalidated before writing.
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(
+            &mut state,
+            now,
+            1,
+            safe_data("Deploy the service to production."),
+        );
+        let outcome = state.on_key(now, Key::CtrlG);
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(
+            outcome.actions,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+        );
+        assert!(writer.is_empty());
+        assert!(!state.autopilot_enabled());
+
+        assert!(prepare_injection("   ").is_err());
+        assert!(prepare_injection("Show me the diff.").is_ok());
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pty closed",
+            ))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pty_write_failure_disengages_and_does_not_log_auto_sent() {
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let actions = state.tick(now + Duration::from_millis(100));
+
+        let dir = crate::testutil::TempDir::new("run-write-fail");
+        let log_path = dir.path().join("audit.jsonl");
+        let mut log = Some(open_log_file(&log_path).expect("open log"));
+        let mut writer = FailingWriter;
+        let mut out = Vec::new();
+        execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+        assert_eq!(state.auto_turns(), 0);
+        assert!(!state.autopilot_enabled());
+        assert!(state
+            .disengage_reason()
+            .is_some_and(|reason| reason.contains("PTY write failed")));
+        let notice = String::from_utf8_lossy(&out);
+        assert!(notice.contains("PTY write failed"), "{notice}");
+        let log_text = std::fs::read_to_string(&log_path).expect("read log");
+        assert!(log_text.contains("\"event\":\"disengaged\""), "{log_text}");
+        assert!(!log_text.contains("\"event\":\"auto_sent\""), "{log_text}");
+    }
+
+    #[test]
+    fn substantive_pty_output_invalidates_ready_safe_countdown() {
+        let now = Instant::now();
+        let mut state = state_auto(1000, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let actions = state.on_substantive_output();
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Log(AuditEvent::AutoCanceled { .. }))));
+        assert!(state.tick(now + Duration::from_secs(5)).is_empty());
+    }
+
+    #[test]
+    fn user_composing_and_paste_suspend_automatic_predictions() {
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let outcome = state.on_paste();
+        assert!(outcome.forward);
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(state.user_composing());
+        assert!(!can_start_prediction(&state));
+
+        // Even if a prediction arrives while composing, no countdown is armed.
+        let mut state = state_auto(100, 8);
+        state.user_composing = true;
+        let actions = ready(&mut state, now, 2, safe_data("Show me the diff."));
+        assert!(matches!(
+            state.phase(),
+            Phase::ReadySafe { deadline: None, .. }
+        ));
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::Inject { .. })));
+
+        // A stale countdown whose input generation changed refuses to fire.
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 3, safe_data("Show me the diff."));
+        state.input_gen += 1;
+        let ticked = state.tick(now + Duration::from_millis(100));
+        assert!(!ticked
+            .iter()
+            .any(|action| matches!(action, Action::Inject { .. })));
+        assert_eq!(state.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn invalidate_if_stale_checks_context_hash() {
+        let now = Instant::now();
+        let mut state = state_auto(1000, 8);
+        ready(&mut state, now, 42, safe_data("Show me the diff."));
+        assert!(state.invalidate_if_stale(Some(42)).is_empty());
+        let actions = state.invalidate_if_stale(Some(43));
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Log(AuditEvent::AutoCanceled { .. }))));
+    }
+
+    #[test]
+    fn enter_and_ctrl_p_respect_centralized_auto_turn_budget() {
+        let now = Instant::now();
+        let mut state = state_auto(100, 1);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        state.auto_turns = 1;
+        assert!(!state.can_auto_send());
+        let enter = state.on_key(now, Key::Enter);
+        assert!(enter.consumed);
+        assert!(!enter
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Inject { .. })));
+        assert!(!state.autopilot_enabled());
+        assert!(enter
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Notice(_))));
+
+        // Ctrl+P refuses re-engagement once the budget is exhausted.
+        let mut state = state_auto(100, 1);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let first = state.tick(now + Duration::from_millis(100));
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(first, &mut state, &mut writer, &mut out, &mut log, false);
+        assert_eq!(state.auto_turns(), 1);
+        state.on_key(now, Key::CtrlP); // toggle off
+        assert!(!state.autopilot_enabled());
+        let refused = state.on_key(now, Key::CtrlP);
+        assert!(!state.autopilot_enabled());
+        assert!(refused.actions.iter().any(
+            |action| matches!(action, Action::Notice(text) if text.contains("budget exhausted"))
+        ));
+    }
+
+    #[test]
+    fn input_disconnect_disengages_and_blocks_reengagement() {
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let actions = state.on_input_disconnected();
+        assert!(!state.autopilot_enabled());
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Notice(text) if text.contains("Input reader disconnected"))));
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Log(AuditEvent::Disengaged { .. }))));
+        let ctrl_p = state.on_key(now, Key::CtrlP);
+        assert!(!state.autopilot_enabled());
+        assert!(ctrl_p
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::Notice(_))));
+    }
+
+    #[test]
+    fn ambiguous_sessions_disengage_and_notice() {
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let actions = state.on_ambiguous_sessions();
+        assert!(!state.autopilot_enabled());
+        assert!(state
+            .disengage_reason()
+            .is_some_and(|reason| reason.contains("ambiguous concurrent Claude sessions")));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(text) if text.contains("ambiguous concurrent Claude sessions")
+        )));
+    }
+
+    #[test]
+    fn turn_completed_skips_trailing_metadata_lines() {
+        let dir = crate::testutil::TempDir::new("turn-completed");
+        let completed = dir.write(
+            "completed.jsonl",
+            &[
+                r#"{"type":"user","message":{"role":"user","content":"Fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}"#,
+                r#"{"type":"system","subtype":"stop_hook_summary","summary":"ok"}"#,
+                r#"{"type":"last-prompt","lastPrompt":"Fix it."}"#,
+                r#"{"type":"cost-state","totalCostUsd":0.01}"#,
+                r#"{"type":"api-request-route","route":"x"}"#,
+                r#"{"type":"attachment","name":"a"}"#,
+                r#"{"type":"summary","summary":"s"}"#,
+                r#"{"type":"progress","value":1}"#,
+            ]
+            .join("\n"),
+        );
+        assert!(turn_completed(&completed));
+
+        let tool_pending = dir.write(
+            "tool-pending.jsonl",
+            &[
+                r#"{"type":"user","message":{"role":"user","content":"Fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working."},{"type":"tool_use","id":"t1","name":"Bash","input":{}}]},"timestamp":"2026-01-01T00:00:00Z"}"#,
+                r#"{"type":"last-prompt","lastPrompt":"Fix it."}"#,
+            ]
+            .join("\n"),
+        );
+        assert!(!turn_completed(&tool_pending));
+
+        let user_last = dir.write(
+            "user-last.jsonl",
+            &[
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Done."}}"#,
+                r#"{"type":"user","message":{"role":"user","content":"Next."}}"#,
+                r#"{"type":"cost-state","totalCostUsd":0.01}"#,
+            ]
+            .join("\n"),
+        );
+        assert!(!turn_completed(&user_last));
+
+        let empty = dir.write("empty.jsonl", "\n\n");
+        assert!(!turn_completed(&empty));
+    }
+
+    #[test]
+    fn session_discovery_filters_by_cwd_and_reports_ambiguity() {
+        assert!(project_dir_encodes_cwd(
+            "-Users-dev-code-demo-app",
+            "/Users/dev/code/demo-app"
+        ));
+        assert!(!project_dir_encodes_cwd(
+            "-Users-dev-code-other",
+            "/Users/dev/code/demo-app"
+        ));
+
+        let dir = crate::testutil::TempDir::new("session-discovery");
+        let first = dir.write(
+            "proj-a/-code-demo/s1.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"First."},"timestamp":"2026-01-01T00:00:00Z"}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Done."},"timestamp":"2026-01-01T00:00:01Z"}"#,
+            ]
+            .join("\n"),
+        );
+        let second = dir.write(
+            "proj-b/-code-demo/s2.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Second."},"timestamp":"2026-01-01T00:00:00Z"}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Done."},"timestamp":"2026-01-01T00:00:01Z"}"#,
+            ]
+            .join("\n"),
+        );
+        dir.write(
+            "proj-c/-code-other/s3.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/other","message":{"role":"user","content":"Other."},"timestamp":"2026-01-01T00:00:00Z"}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Done."},"timestamp":"2026-01-01T00:00:01Z"}"#,
+            ]
+            .join("\n"),
+        );
+        let since = SystemTime::now() - Duration::from_secs(60);
+        let matches = find_updated_sessions(dir.path(), since, Some(Path::new("/code/demo")));
+        assert_eq!(matches.len(), 2);
+        assert!(matches.contains(&first));
+        assert!(matches.contains(&second));
+
+        // Parsed cwd match works even when the parent directory does not encode it.
+        let encoded_other = dir.write(
+            "weird-dir/s4.jsonl",
+            r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Cwd."}}"#,
+        );
+        let parsed = transcript::parse_transcript_file(&encoded_other).expect("parse");
+        assert!(session_matches_cwd(
+            &encoded_other,
+            &parsed,
+            Path::new("/code/demo")
+        ));
+        let no_cwd = find_updated_sessions(dir.path(), since, None);
+        assert!(no_cwd.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_created_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::testutil::TempDir::new("log-perms");
+        let path = dir.path().join("audit.jsonl");
+        let _file = open_log_file(&path).expect("open log");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

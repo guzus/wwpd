@@ -1,5 +1,6 @@
 //! Built-in and custom personas.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -385,19 +386,18 @@ pub fn init_persona(name: &str, out: Option<&Path>, force: bool) -> Result<PathB
 /// Execute a `wwpd persona ...` subcommand.
 pub fn run_persona(args: &PersonaArgs) -> Result<(), AppError> {
     match &args.command {
-        PersonaCommand::List => {
-            print_persona_list();
-            Ok(())
-        }
+        PersonaCommand::List => print_persona_list(),
         PersonaCommand::Show(show) => show_persona(show),
         PersonaCommand::Init(init) => run_persona_init(init),
     }
 }
 
-fn print_persona_list() {
-    println!("Built-in personas:");
+fn print_persona_list() -> Result<(), AppError> {
+    let mut out = String::new();
+    out.push_str("Built-in personas:\n");
     for persona in builtin_personas() {
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<8} {}",
             persona.name,
             if persona.title.is_empty() {
@@ -410,14 +410,17 @@ fn print_persona_list() {
 
     let custom = list_custom_personas();
     match custom_personas_dir() {
-        Some(dir) => println!("\nCustom personas ({}):", dir.display()),
-        None => println!("\nCustom personas:"),
+        Some(dir) => {
+            let _ = writeln!(out, "\nCustom personas ({}):", dir.display());
+        }
+        None => out.push_str("\nCustom personas:\n"),
     }
     if custom.is_empty() {
-        println!("  (none — create one with `wwpd persona init <name>`)");
+        out.push_str("  (none — create one with `wwpd persona init <name>`)\n");
     } else {
         for persona in custom {
-            println!(
+            let _ = writeln!(
+                out,
                 "  {:<8} {}",
                 persona.name,
                 if persona.title.is_empty() {
@@ -428,13 +431,16 @@ fn print_persona_list() {
             );
         }
     }
+    crate::output::write_stdout(&out)
 }
 
 fn show_persona(args: &PersonaShowArgs) -> Result<(), AppError> {
     let persona = load_persona(&args.persona)?;
-    println!("{} — {}", persona.name, persona.title);
-    println!("source: {}", persona.source_label());
-    println!(
+    let mut out = String::new();
+    let _ = writeln!(out, "{} — {}", persona.name, persona.title);
+    let _ = writeln!(out, "source: {}", persona.source_label());
+    let _ = writeln!(
+        out,
         "retrieval: {}",
         if persona.uses_retrieval() {
             "BM25 few-shot examples from local transcripts"
@@ -443,29 +449,31 @@ fn show_persona(args: &PersonaShowArgs) -> Result<(), AppError> {
         }
     );
     if !persona.description.is_empty() {
-        println!("description: {}", persona.description);
+        let _ = writeln!(out, "description: {}", persona.description);
     }
-    println!("\nprompt:");
+    out.push_str("\nprompt:\n");
     for line in persona.prompt.lines() {
-        println!("  {line}");
+        let _ = writeln!(out, "  {line}");
     }
     if !persona.rules.is_empty() {
-        println!("\nrules:");
+        out.push_str("\nrules:\n");
         for rule in &persona.rules {
-            println!("  - {rule}");
+            let _ = writeln!(out, "  - {rule}");
         }
     }
-    Ok(())
+    crate::output::write_stdout(&out)
 }
 
 fn run_persona_init(args: &PersonaInitArgs) -> Result<(), AppError> {
     let path = init_persona(&args.name, args.out.as_deref(), args.force)?;
-    println!("Wrote persona template to {}", path.display());
-    println!(
+    let mut out = String::new();
+    let _ = writeln!(out, "Wrote persona template to {}", path.display());
+    let _ = writeln!(
+        out,
         "Try it: wwpd suggest --persona {} --offline --prompt \"...\" --assistant \"...\"",
         path.display()
     );
-    Ok(())
+    crate::output::write_stdout(&out)
 }
 
 #[cfg(test)]

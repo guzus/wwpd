@@ -1256,9 +1256,9 @@ pub fn run_bench(args: &BenchArgs) -> Result<(), AppError> {
     if args.json {
         let json = serde_json::to_string_pretty(&report)
             .map_err(|err| AppError::Predict(format!("could not serialize bench report: {err}")))?;
-        println!("{json}");
+        crate::output::writeln_stdout(&json)?;
     } else {
-        print!("{}", render_terminal(&report));
+        crate::output::write_stdout(&render_terminal(&report))?;
     }
     Ok(())
 }

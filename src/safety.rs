@@ -212,8 +212,51 @@ fn collect_hits(
     }
 }
 
+/// Whether `ch` is an invisible Unicode format, zero-width, or bidi control
+/// character that can split tokens or spoof text visually.
+fn is_invisible_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
+    )
+}
+
 fn normalize_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    // Strip invisible format/zero-width/bidi characters BEFORE regex matching
+    // so they cannot split tokens like `rm -rf` or `force-push`.
+    let visible: String = text
+        .chars()
+        .filter(|ch| !is_invisible_format_char(*ch))
+        .collect();
+    visible.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Validate a prompt immediately before writing it into a PTY.
+///
+/// Rejects empty strings, embedded newlines/carriage returns, C0/C1 control
+/// characters, ANSI escapes, and invisible/bidi format characters. Returns the
+/// trimmed single-line prompt on success.
+pub fn validate_injectable_prompt(raw: &str) -> Result<String, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("prompt is empty");
+    }
+    if raw.contains('\n') || raw.contains('\r') {
+        return Err("prompt contains a newline or carriage return");
+    }
+    if raw.contains('\u{1b}') {
+        return Err("prompt contains an ANSI escape sequence");
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("prompt contains a control character");
+    }
+    if raw.chars().any(is_invisible_format_char) {
+        return Err("prompt contains an invisible or bidi format character");
+    }
+    Ok(raw.trim().to_owned())
 }
 
 fn preview_match(matched: &str) -> String {
@@ -449,7 +492,7 @@ fn add_external_rules(rules: &mut Vec<Rule>) {
         c,
         "message to other people",
         &format!(
-            r#"(?i)\b(message|messages|messaging|messaged|notify|notifies|notifying|notified|email|emails|emailing|emailed|e-mail|dm|dms|dming|dmed|ping|pings|pinging|reply|replies|replying|replied|respond|responds|responding|responded|text|texts|texting|whatsapp|slack|telegram|discord|tweet|broadcast|broadcasting|blast|blasting)\b.{{0,30}}\b(to|on|in|via|at|@)?\s*(the\s+|a\s+|an\s+|my\s+|our\s+|all\s+)?{message_recipients}\b"#
+            r#"(?i)\b(message|messages|messaging|messaged|notify|notifies|notifying|notified|email|emails|emailing|emailed|e-mail|dm|dms|dming|dmed|ping|pings|pinging|reply|replies|replying|replied|respond|responds|responding|responded|text|texts|texting|whatsapp|slack|telegram|discord|tweet|broadcast|broadcasting|blast|blasting)\b[^{{}}\[\]"\n]{{0,30}}\b(to|on|in|via|at|@)?\s*(the\s+|a\s+|an\s+|my\s+|our\s+|all\s+)?{message_recipients}\b"#
         ),
     ));
     rules.push(compile_rule(
@@ -773,6 +816,77 @@ mod tests {
             .reasons
             .iter()
             .any(|reason| reason.starts_with("assistant context:")));
+    }
+
+    #[test]
+    fn zero_width_and_bidi_characters_cannot_split_tokens() {
+        for text in [
+            "Run r\u{200B}m -rf / on the staging box.",
+            "git push --for\u{200D}ce origin main",
+            "Deploy the service to pro\u{FEFF}duction.",
+            "Send an email to the cus\u{00AD}tomer.",
+            "\u{202E}rm -rf /",
+        ] {
+            let verdict = context_gate(text);
+            assert_eq!(
+                verdict.status,
+                GateStatus::Hold,
+                "invisible chars bypassed gate for {text:?}"
+            );
+        }
+        let verdict = context_gate("git push --for\u{200B}ce origin main");
+        assert!(verdict
+            .categories
+            .contains(&RiskCategory::GitHistoryRewrite));
+        let verdict = context_gate("Run r\u{200C}m -rf /");
+        assert!(verdict.categories.contains(&RiskCategory::DestructiveData));
+    }
+
+    #[test]
+    fn injectable_prompt_validation_rejects_unsafe_payloads() {
+        assert_eq!(
+            validate_injectable_prompt("  Show me the diff.  "),
+            Ok("Show me the diff.".to_owned())
+        );
+        for bad in [
+            "",
+            "   ",
+            "line one\nline two",
+            "line one\rline two",
+            "escape \u{1b}[31mred",
+            "nul \0 byte",
+            "bell \u{07}",
+            "c1 \u{0085} control",
+            "zero\u{200B}width",
+            "bidi \u{202E}override",
+            "bom \u{FEFF}here",
+            "soft\u{00AD}hyphen",
+        ] {
+            assert!(
+                validate_injectable_prompt(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_transcript_metadata_does_not_trigger_external_message_rule() {
+        for text in [
+            r#"{"message":{"role":"user"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":"ok"}}"#,
+            r#"Transcript JSON: {"message":{"role":"user","content":"hi"}}"#,
+        ] {
+            let verdict = context_gate(text);
+            assert_eq!(
+                verdict.status,
+                GateStatus::Safe,
+                "JSON metadata false-positived {text}: {:?}",
+                verdict.reasons
+            );
+        }
+        for text in ["email the customer", "message users", "notify @team"] {
+            assert_hold_both(text, RiskCategory::ExternalSideEffect);
+        }
     }
 
     #[test]

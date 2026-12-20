@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -28,6 +29,21 @@ const NEXUS_EXPORT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Maximum accepted API-key length. Real keys are far shorter.
 const MAX_KEY_LEN: usize = 8 * 1024;
 
+/// Maximum bytes captured from each exporter pipe. Remaining output is drained
+/// and discarded so pipes never fill and deadlock the child.
+const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Environment variables stripped from Node.js child processes so the
+/// exporter cannot be hijacked by injected preload hooks or module paths.
+const STRIPPED_NODE_ENV_VARS: [&str; 6] = [
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+];
+
 /// Errors produced while resolving credentials.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -41,6 +57,10 @@ pub enum ConfigError {
         origin: &'static str,
         reason: &'static str,
     },
+
+    /// The base URL is not safe or well-formed.
+    #[error("invalid base URL `{url}`: {reason}")]
+    InvalidBaseUrl { url: String, reason: &'static str },
 }
 
 /// Where an API key came from.
@@ -166,6 +186,82 @@ pub fn is_fireworks_base_url(base_url: &str) -> bool {
     host == "fireworks.ai" || host.ends_with(".fireworks.ai")
 }
 
+fn authority_host(base_url: &str) -> Option<&str> {
+    let trimmed = base_url.trim();
+    let rest = trimmed.split_once("://").map(|(_, rest)| rest)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(inner) = host_port.strip_prefix('[') {
+        inner.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether `host` is an explicit loopback host allowed over plain HTTP.
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(normalized.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Enforce HTTPS for remote base URLs and allow HTTP only for explicit
+/// loopback hosts (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn validate_base_url(base_url: &str) -> Result<(), &'static str> {
+    let trimmed = base_url.trim();
+    let Some((scheme, _)) = trimmed.split_once("://") else {
+        return Err("must start with https:// (or http:// for loopback hosts)");
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let host = authority_host(trimmed).ok_or("host is missing or malformed")?;
+    match scheme.as_str() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
+        "http" => {
+            Err("must use https:// for remote hosts (http:// is allowed only for localhost, 127.0.0.1, [::1])")
+        }
+        _ => Err("must start with https:// (or http:// for loopback hosts)"),
+    }
+}
+
+/// Render a URL for error messages with userinfo, query, and fragment stripped.
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let without_fragment = rest.split('#').next().unwrap_or("");
+    let without_query = without_fragment.split('?').next().unwrap_or("");
+    let (authority, path) = match without_query.find('/') {
+        Some(index) => (&without_query[..index], &without_query[index..]),
+        None => (without_query, ""),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let mut out = String::new();
+    if let Some(scheme) = scheme {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    out.push_str(host_port);
+    out.push_str(path);
+    out
+}
+
 /// Resolve an API key using the process environment and, for Fireworks base
 /// URLs only, the Fireworks Nexus stored-key exporter.
 ///
@@ -178,7 +274,8 @@ pub fn is_fireworks_base_url(base_url: &str) -> bool {
 ///      stored key.
 ///    - For a specific non-`auto` model, `FIREWORKS_API_KEY` is used when
 ///      present; otherwise the Nexus CLI stored key is tried.
-/// 3. For non-Fireworks base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
+/// 3. For non-Fireworks base URLs: `OPENAI_API_KEY` only (never the Fireworks
+///    key or the Fireworks Nexus CLI stored key).
 pub fn resolve_api_key(
     base_url: &str,
     model: &str,
@@ -206,6 +303,10 @@ where
     F: Fn(&str) -> Option<String>,
     N: FnOnce() -> Option<ApiKey>,
 {
+    validate_base_url(base_url).map_err(|reason| ConfigError::InvalidBaseUrl {
+        url: sanitize_url_for_display(base_url),
+        reason,
+    })?;
     let fireworks = is_fireworks_base_url(base_url);
 
     if let Some(key) = env_key("WWPD_API_KEY", KeySource::WwpdEnv, &get_env)? {
@@ -229,17 +330,12 @@ where
                 return Ok(key);
             }
         }
-    } else {
-        if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
-            return Ok(key);
-        }
-        if let Some(key) = env_key("OPENAI_API_KEY", KeySource::OpenAiEnv, &get_env)? {
-            return Ok(key);
-        }
+    } else if let Some(key) = env_key("OPENAI_API_KEY", KeySource::OpenAiEnv, &get_env)? {
+        return Ok(key);
     }
 
     Err(ConfigError::MissingApiKey {
-        base_url: base_url.trim().to_owned(),
+        base_url: sanitize_url_for_display(base_url),
         hint: missing_key_hint(fireworks).to_owned(),
     })
 }
@@ -275,26 +371,47 @@ where
 /// exporter is never surfaced because it could contain sensitive data.
 pub fn discover_nexus_key() -> Option<ApiKey> {
     let home = dirs::home_dir()?;
+    // Validate the exporter script path BEFORE probing Node binaries.
+    let script = validate_nexus_script(&home)?;
     let node = find_node_binary()?;
-    discover_nexus_key_with(&home, &node)
+    run_nexus_exporter(&script, &node)
 }
 
 /// Testable core of [`discover_nexus_key`] with an explicit home directory and
 /// Node.js binary.
+#[cfg(test)]
 fn discover_nexus_key_with(home: &Path, node: &Path) -> Option<ApiKey> {
+    let script = validate_nexus_script(home)?;
+    run_nexus_exporter(&script, node)
+}
+
+/// Validate that the Nexus exporter script exists, is a regular file (not a
+/// symlink), and resolves inside `~/.nexus`.
+fn validate_nexus_script(home: &Path) -> Option<PathBuf> {
     let script = home.join(NEXUS_EXPORT_REL);
-    if !script.is_file() {
+    let metadata = fs::symlink_metadata(&script).ok()?;
+    if !metadata.file_type().is_file() {
         return None;
     }
-    let output = run_with_timeout(
-        Command::new(node)
-            .arg(&script)
-            .args(["key", "export", "--stored-only"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-        NEXUS_EXPORT_TIMEOUT,
-    )?;
+    let canonical_home = fs::canonicalize(home).ok()?;
+    let canonical_script = fs::canonicalize(&script).ok()?;
+    let nexus_root = canonical_home.join(".nexus");
+    if !canonical_script.starts_with(&nexus_root) {
+        return None;
+    }
+    Some(canonical_script)
+}
+
+fn run_nexus_exporter(script: &Path, node: &Path) -> Option<ApiKey> {
+    let mut command = Command::new(node);
+    command
+        .arg(script)
+        .args(["key", "export", "--stored-only"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    harden_node_command(&mut command);
+    let output = run_with_timeout(&mut command, NEXUS_EXPORT_TIMEOUT)?;
     if !output.status.success() {
         return None;
     }
@@ -303,17 +420,19 @@ fn discover_nexus_key_with(home: &Path, node: &Path) -> Option<ApiKey> {
     ApiKey::new(raw, KeySource::NexusStored).ok()
 }
 
-/// Find a Node.js >= 22 binary in `PATH`, `~/.nvm/versions/node`, or the
-/// usual Homebrew locations.
+fn harden_node_command(command: &mut Command) {
+    for var in STRIPPED_NODE_ENV_VARS {
+        command.env_remove(var);
+    }
+}
+
+/// Find a Node.js >= 22 binary in `PATH` (absolute entries only),
+/// `~/.nvm/versions/node`, or the usual Homebrew locations.
 pub fn find_node_binary() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            if !dir.as_os_str().is_empty() {
-                candidates.push(dir.join("node"));
-            }
-        }
+        candidates.extend(node_path_candidates(&path_var));
     }
     if let Some(home) = dirs::home_dir() {
         candidates.extend(nvm_node_candidates(
@@ -335,6 +454,15 @@ pub fn find_node_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Node candidates from a `PATH` value, ignoring relative entries so the
+/// current directory cannot shadow the trusted binary.
+fn node_path_candidates(path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
+    env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("node"))
+        .collect()
 }
 
 /// Node installations under `~/.nvm/versions/node`, newest version first.
@@ -368,14 +496,14 @@ fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn node_major_version(node: &Path) -> Option<u32> {
-    let output = run_with_timeout(
-        Command::new(node)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-        Duration::from_secs(3),
-    )?;
+    let mut command = Command::new(node);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    harden_node_command(&mut command);
+    let output = run_with_timeout(&mut command, Duration::from_secs(3))?;
     if !output.status.success() {
         return None;
     }
@@ -390,13 +518,16 @@ pub fn parse_node_major(version_output: &str) -> Option<u32> {
     without_v.split('.').next()?.parse::<u32>().ok()
 }
 
-/// Run a configured command, killing it if it exceeds `timeout`.
+/// Run a configured command, draining stdout/stderr concurrently with bounded
+/// capture so pipe buffers cannot fill and deadlock, killing it on timeout.
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = command.spawn().ok()?;
+    let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
+    let stderr_reader = child.stderr.take().map(spawn_bounded_reader);
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -411,7 +542,39 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::pro
                 return None;
             }
         }
-    }
+    };
+    let stdout = stdout_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default();
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut captured: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_CAPTURE_BYTES.saturating_sub(captured.len());
+                    if room > 0 {
+                        let take = n.min(room);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        captured
+    })
 }
 
 /// Extract a key from the Fireworks Nexus exporter's stdout.
@@ -700,6 +863,23 @@ mod tests {
         .expect("key resolves");
         assert_eq!(key.source(), KeySource::OpenAiEnv);
 
+        // Non-Fireworks URLs must never send FIREWORKS_API_KEY or the Nexus
+        // stored key.
+        let called = Cell::new(false);
+        let err = resolve_api_key_with(
+            "http://localhost:11434/v1",
+            "auto",
+            false,
+            |name| (name == "FIREWORKS_API_KEY").then(|| "fw-key".to_owned()),
+            || {
+                called.set(true);
+                Some(ApiKey::new("nexus-key", KeySource::NexusStored).expect("valid"))
+            },
+        )
+        .expect_err("FIREWORKS_API_KEY and nexus must not be used for non-Fireworks");
+        assert!(!called.get());
+        assert!(matches!(err, ConfigError::MissingApiKey { .. }));
+
         let err = resolve_with_env(
             "https://api.fireworks.ai/inference/v1",
             &[("OPENAI_API_KEY", "oa-key")],
@@ -707,6 +887,137 @@ mod tests {
         )
         .expect_err("OPENAI_API_KEY must not be used for Fireworks");
         assert!(matches!(err, ConfigError::MissingApiKey { .. }));
+    }
+
+    #[test]
+    fn base_url_requires_https_except_explicit_loopback() {
+        for ok in [
+            "https://api.fireworks.ai/inference/v1",
+            "https://api.openai.com/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(validate_base_url(ok).is_ok(), "should allow {ok}");
+        }
+        for bad in [
+            "http://api.fireworks.ai/inference/v1",
+            "http://example.com/v1",
+            "http://localhost.evil.example/v1",
+            "http://127.0.0.1@evil.example/v1",
+            "http://[::1]@evil.example/v1",
+            "api.fireworks.ai/v1",
+            "ftp://example.com/v1",
+            "",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "should reject {bad}");
+        }
+
+        let err = resolve_with_env("http://example.com/v1", &[("WWPD_API_KEY", "k")], None)
+            .expect_err("remote http rejected");
+        assert!(matches!(err, ConfigError::InvalidBaseUrl { .. }));
+    }
+
+    #[test]
+    fn error_urls_strip_userinfo_query_and_fragment() {
+        assert_eq!(
+            sanitize_url_for_display("https://user:secret@api.example.com/v1?api_key=leaked#frag"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8080/v1?token=abc"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://example.com"),
+            "https://example.com"
+        );
+
+        let err = resolve_api_key_with(
+            "http://user:secret@example.com/v1?key=leak#frag",
+            "auto",
+            false,
+            |_| None,
+            || None,
+        )
+        .expect_err("remote http rejected");
+        let message = err.to_string();
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("leak"), "{message}");
+        assert!(!message.contains("frag"), "{message}");
+        assert!(message.contains("http://example.com/v1"), "{message}");
+    }
+
+    #[test]
+    fn node_path_candidates_ignore_relative_entries() {
+        let candidates = node_path_candidates(std::ffi::OsStr::new(
+            ".:/usr/local/bin:relative/bin:/opt/homebrew/bin",
+        ));
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("/usr/local/bin/node"),
+                PathBuf::from("/opt/homebrew/bin/node"),
+            ]
+        );
+    }
+
+    #[test]
+    fn harden_node_command_clears_injection_env_vars() {
+        let mut command = Command::new("/bin/sh");
+        command.env("NODE_OPTIONS", "--require /tmp/evil.js");
+        command.env("NODE_PATH", "/tmp/evil");
+        command.env("LD_PRELOAD", "/tmp/evil.so");
+        command.env("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib");
+        command.env("DYLD_LIBRARY_PATH", "/tmp/evil");
+        command.env("DYLD_FRAMEWORK_PATH", "/tmp/evil");
+        harden_node_command(&mut command);
+        let envs: HashMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in STRIPPED_NODE_ENV_VARS {
+            assert_eq!(envs.get(var), Some(&None), "{var} was not cleared");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_drains_large_output_without_deadlock() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("i=0; while [ $i -lt 6000 ]; do printf '0123456789abcdef'; i=$((i+1)); done")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        let output = run_with_timeout(&mut command, Duration::from_secs(5)).expect("output");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), MAX_CAPTURE_BYTES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nexus_script_validation_rejects_symlinks_outside_nexus() {
+        use crate::testutil::TempDir;
+
+        let home = TempDir::new("nexus-symlink-home");
+        let outside = TempDir::new("nexus-outside");
+        let outside_script = outside.write("evil.mjs", "printf '{\"api_key\":\"stolen\"}'\n");
+        let script = home.path().join(NEXUS_EXPORT_REL);
+        if let Some(parent) = script.parent() {
+            fs::create_dir_all(parent).expect("create exporter dir");
+        }
+        std::os::unix::fs::symlink(&outside_script, &script).expect("create symlink");
+        assert!(validate_nexus_script(home.path()).is_none());
+        assert!(discover_nexus_key_with(home.path(), Path::new("/bin/sh")).is_none());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! terminal, raw-mode restoration, key encoding, and ANSI stripping.
 
 use std::io::{Read, Write};
+use std::sync::Once;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
@@ -83,9 +84,23 @@ pub struct RawModeGuard {
     active: bool,
 }
 
+/// Install a panic hook that restores the terminal out of raw mode before the
+/// previous hook runs, so panics never leave the terminal stuck.
+pub fn install_raw_mode_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::terminal::disable_raw_mode();
+            previous(info);
+        }));
+    });
+}
+
 impl RawModeGuard {
     /// Enable raw mode. Returns an error if stdin is not a terminal.
     pub fn enable() -> std::io::Result<Self> {
+        install_raw_mode_panic_hook();
         crossterm::terminal::enable_raw_mode()?;
         Ok(Self { active: true })
     }
@@ -253,6 +268,12 @@ mod tests {
     #[test]
     fn pty_backend_is_linked() {
         assert!(backend_available());
+    }
+
+    #[test]
+    fn panic_hook_installation_is_idempotent() {
+        install_raw_mode_panic_hook();
+        install_raw_mode_panic_hook();
     }
 
     #[test]

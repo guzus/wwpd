@@ -363,17 +363,38 @@ fn retrieve_for_context(args: &SuggestArgs, context: &SuggestContext) -> Retriev
     );
 
     let filter = match context.session_source.as_deref() {
-        Some(source) => {
-            if context.as_of.is_some() {
-                SearchFilter::for_current(context.as_of, source, context.turn_index)
-            } else {
-                // No timestamp on the current turn: exclude the whole current
-                // transcript and every undated or future-dated example rather
-                // than risk leaking a future turn.
-                SearchFilter::for_current(Some(Utc::now()), source, None)
+        Some(source) => match context.as_of {
+            Some(as_of) => SearchFilter::for_current(Some(as_of), source, context.turn_index),
+            None => {
+                // Undated current turn: disable time-cutoff retrieval rather
+                // than guessing `Utc::now()` and risking future leakage.
+                return RetrievalOutcome {
+                    info: RetrievalInfo {
+                        history_dir: Some(history_dir.display().to_string()),
+                        files_found: 0,
+                        examples_indexed: 0,
+                        examples_used: 0,
+                        examples: Vec::new(),
+                    },
+                    examples: Vec::new(),
+                };
             }
-        }
-        None => SearchFilter::before(context.as_of.unwrap_or_else(Utc::now)),
+        },
+        None => match context.as_of {
+            Some(as_of) => SearchFilter::before(as_of),
+            None => {
+                return RetrievalOutcome {
+                    info: RetrievalInfo {
+                        history_dir: Some(history_dir.display().to_string()),
+                        files_found: 0,
+                        examples_indexed: 0,
+                        examples_used: 0,
+                        examples: Vec::new(),
+                    },
+                    examples: Vec::new(),
+                };
+            }
+        },
     };
 
     let examples = loaded.index.search(&query, DEFAULT_TOP_K, &filter);
@@ -1031,6 +1052,14 @@ pub fn truncate_words(text: &str, max_words: usize) -> String {
         .join(" ")
 }
 
+/// Parsed suggestions plus the fail-closed aggregate risk flag across every raw
+/// model item (before deduplication or truncation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSuggestions {
+    pub suggestions: Vec<Suggestion>,
+    pub any_model_risky: bool,
+}
+
 /// Parse and validate the model's JSON suggestions.
 ///
 /// Accepts a bare array, `{"suggestions": [...]}`, markdown-fenced JSON, and
@@ -1038,6 +1067,16 @@ pub fn truncate_words(text: &str, max_words: usize) -> String {
 /// normalized to `0.0..=1.0`; rationales are capped at 12 words; duplicates
 /// are removed; at most three suggestions are returned.
 pub fn parse_suggestions(raw: &str) -> Result<Vec<Suggestion>, AppError> {
+    Ok(parse_suggestions_detailed(raw)?.suggestions)
+}
+
+/// Parse suggestions while preserving the aggregate model risk flag.
+///
+/// INVARIANT: `any_model_risky` aggregates across EVERY raw item before any
+/// deduplication or truncation, and fails closed (`true`) when `risky` is
+/// missing or not a JSON boolean. A later duplicate or a fourth item can
+/// therefore never drop a risk flag before gating.
+pub fn parse_suggestions_detailed(raw: &str) -> Result<ParsedSuggestions, AppError> {
     let value = extract_json_value(raw)
         .ok_or_else(|| AppError::Predict("model output did not contain valid JSON".to_owned()))?;
 
@@ -1059,6 +1098,17 @@ pub fn parse_suggestions(raw: &str) -> Result<Vec<Suggestion>, AppError> {
             ))
         }
     };
+
+    // Fail-closed aggregate over every raw item BEFORE dedup/truncation.
+    let any_model_risky = items.iter().any(|item| match item.as_object() {
+        Some(object) => match object.get("risky") {
+            Some(Value::Bool(flag)) => *flag,
+            // Missing or non-boolean `risky` fails closed.
+            _ => true,
+        },
+        // A non-object item is malformed output: fail closed.
+        None => true,
+    });
 
     let mut suggestions: Vec<Suggestion> = Vec::new();
     for item in items {
@@ -1092,7 +1142,10 @@ pub fn parse_suggestions(raw: &str) -> Result<Vec<Suggestion>, AppError> {
             .get("confidence")
             .and_then(parse_confidence)
             .unwrap_or(0.5);
-        let risky = object.get("risky").and_then(parse_bool).unwrap_or(false);
+        let risky = match object.get("risky") {
+            Some(Value::Bool(flag)) => *flag,
+            _ => true,
+        };
         let raw_rationale = object
             .get("rationale")
             .and_then(Value::as_str)
@@ -1121,7 +1174,10 @@ pub fn parse_suggestions(raw: &str) -> Result<Vec<Suggestion>, AppError> {
             "model returned no usable suggestions".to_owned(),
         ));
     }
-    Ok(suggestions)
+    Ok(ParsedSuggestions {
+        suggestions,
+        any_model_risky,
+    })
 }
 
 fn parse_confidence(value: &Value) -> Option<f64> {
@@ -1140,19 +1196,6 @@ fn parse_confidence(value: &Value) -> Option<f64> {
     };
     let clamped = normalized.clamp(0.0, 1.0);
     Some((clamped * 100.0).round() / 100.0)
-}
-
-fn parse_bool(value: &Value) -> Option<bool> {
-    match value {
-        Value::Bool(flag) => Some(*flag),
-        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
-            "true" | "yes" | "1" => Some(true),
-            "false" | "no" | "0" => Some(false),
-            _ => None,
-        },
-        Value::Number(number) => number.as_i64().map(|n| n != 0),
-        _ => None,
-    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1235,17 +1278,19 @@ pub fn suggest_from_context(
         .map(|outcome| outcome.examples.as_slice())
         .unwrap_or(&[]);
 
-    let (mode, model, latency_ms, suggestions, usage) = if args.offline {
+    let (mode, model, latency_ms, suggestions, usage, model_flagged) = if args.offline {
         safety::warm_up();
         let started = Instant::now();
         let suggestions = OfflinePredictor::new().predict(&persona, context);
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let model_flagged = suggestions.iter().any(|suggestion| suggestion.risky);
         (
             Mode::Offline,
             OFFLINE_MODEL.to_owned(),
             latency_ms,
             suggestions,
             None,
+            model_flagged,
         )
     } else {
         let owned_key;
@@ -1268,19 +1313,20 @@ pub fn suggest_from_context(
             max_tokens: DEFAULT_MAX_TOKENS,
         };
         let response = http.complete(&request)?;
-        let suggestions = parse_suggestions(&response.content)?;
+        let parsed = parse_suggestions_detailed(&response.content)?;
+        let model_flagged = parsed.any_model_risky;
         (
             Mode::Online,
             response.model,
             response.latency_ms,
-            suggestions,
+            parsed.suggestions,
             response.usage,
+            model_flagged,
         )
     };
 
     let candidate_texts: Vec<String> = suggestions.iter().map(|s| s.text.clone()).collect();
     let deterministic = safety::evaluate_deterministic(context.safety_text(), &candidate_texts);
-    let model_flagged = suggestions.iter().any(|s| s.risky);
     let gate = safety::combine_gate(&deterministic, model_flagged);
 
     Ok(SuggestOutput {
@@ -1312,9 +1358,9 @@ pub fn run_suggest(args: &SuggestArgs) -> Result<(), AppError> {
     if args.json {
         let json = serde_json::to_string_pretty(&output)
             .map_err(|err| AppError::Predict(format!("could not serialize output: {err}")))?;
-        println!("{json}");
+        crate::output::writeln_stdout(&json)?;
     } else {
-        print!("{}", render_human(&output, color_enabled()));
+        crate::output::write_stdout(&render_human(&output, color_enabled()))?;
     }
     Ok(())
 }
@@ -1531,10 +1577,93 @@ mod tests {
         assert_eq!(suggestions[0].text, "Tighten the error type.");
         assert_eq!(suggestions[0].intent, Intent::Clarify);
         assert_eq!(suggestions[0].confidence, 0.0);
-        assert!(!suggestions[0].risky);
+        // Missing `risky` fails closed.
+        assert!(suggestions[0].risky);
         assert_eq!(suggestions[1].intent, Intent::Verify);
         assert_eq!(suggestions[1].confidence, 0.04);
+        // Non-boolean `risky` fails closed.
         assert!(suggestions[1].risky);
+    }
+
+    #[test]
+    fn model_risk_flags_are_never_dropped_before_gating() {
+        // Duplicate suggestion: first says safe, duplicate later says risky.
+        let duplicate = r#"{"suggestions":[
+            {"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":false,"rationale":"a"},
+            {"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":true,"rationale":"b"}
+        ]}"#;
+        let parsed = parse_suggestions_detailed(duplicate).expect("parses");
+        assert_eq!(parsed.suggestions.len(), 1);
+        assert!(parsed.any_model_risky);
+        let texts: Vec<&str> = parsed.suggestions.iter().map(|s| s.text.as_str()).collect();
+        let deterministic = safety::evaluate_deterministic("", &texts);
+        assert_eq!(
+            safety::combine_gate(&deterministic, parsed.any_model_risky).status,
+            GateStatus::Hold
+        );
+
+        // Risky flag on a fourth item dropped by truncation still holds.
+        let fourth = r#"{"suggestions":[
+            {"text":"First.","intent":"verify","confidence":0.9,"risky":false,"rationale":"a"},
+            {"text":"Second.","intent":"verify","confidence":0.9,"risky":false,"rationale":"b"},
+            {"text":"Third.","intent":"verify","confidence":0.9,"risky":false,"rationale":"c"},
+            {"text":"Fourth.","intent":"verify","confidence":0.9,"risky":true,"rationale":"d"}
+        ]}"#;
+        let parsed = parse_suggestions_detailed(fourth).expect("parses");
+        assert_eq!(parsed.suggestions.len(), 3);
+        assert!(parsed.any_model_risky);
+
+        // Missing or malformed `risky` fails closed and produces Hold.
+        for raw in [
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9}]}"#,
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":"false"}]}"#,
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":0}]}"#,
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":null}]}"#,
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":false}, "malformed"]}"#,
+        ] {
+            let parsed = parse_suggestions_detailed(raw).expect("parses");
+            assert!(parsed.any_model_risky, "should fail closed: {raw}");
+            let texts: Vec<&str> = parsed.suggestions.iter().map(|s| s.text.as_str()).collect();
+            let deterministic = safety::evaluate_deterministic("", &texts);
+            assert_eq!(
+                safety::combine_gate(&deterministic, parsed.any_model_risky).status,
+                GateStatus::Hold,
+                "raw: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn undated_current_turn_disables_time_cutoff_retrieval() {
+        let dir = TempDir::new("undated-retrieval");
+        let session = dir.write(
+            "history/current/undated.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/current","message":{"role":"user","content":"Fix the parser."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":"Done. Tests pass."}}"#,
+            ]
+            .join("\n"),
+        );
+        dir.write(
+            "history/other/past.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/alpha","message":{"role":"user","content":"Show the diff and test output for the parser fix."},"timestamp":"2020-01-01T09:00:00Z"}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":"All set."},"timestamp":"2020-01-01T09:00:05Z"}"#,
+            ]
+            .join("\n"),
+        );
+
+        let mut args = explicit_args("", "");
+        args.prompt = None;
+        args.assistant = None;
+        args.session = Some(session);
+        args.persona = "you".to_owned();
+        args.history_dir = Some(dir.path().join("history"));
+
+        let output = suggest(&args).expect("offline you suggest");
+        let retrieval = output.retrieval.as_ref().expect("retrieval info");
+        assert_eq!(retrieval.examples_used, 0);
+        assert!(retrieval.examples.is_empty());
     }
 
     #[test]

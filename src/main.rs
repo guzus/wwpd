@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -8,8 +9,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(AppError::ChildExit(code)) => ExitCode::from(AppError::ChildExit(code).exit_code()),
         Err(error) => {
-            eprintln!("wwpd: {error}");
+            let _ = writeln!(std::io::stderr(), "wwpd: {error}");
             ExitCode::from(error.exit_code())
         }
     }

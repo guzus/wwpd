@@ -12,6 +12,7 @@ pub mod config;
 pub mod demo;
 pub mod error;
 pub mod fixtures;
+pub mod output;
 pub mod persona;
 pub mod pty;
 pub mod retrieval;

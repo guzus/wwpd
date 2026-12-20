@@ -225,17 +225,15 @@ fn emit_output(
     if args.json {
         let json = serde_json::to_string(output)
             .map_err(|err| AppError::Predict(format!("could not serialize output: {err}")))?;
-        println!("{json}");
+        crate::output::writeln_stdout(&json)?;
     } else {
-        print!("{}", render_dashboard(output, session, color));
-        let _ = std::io::stdout().flush();
+        crate::output::write_stdout(&render_dashboard(output, session, color))?;
     }
     Ok(())
 }
 
 fn emit_notice(message: &str) {
-    print!("\r\n{message}\r\n");
-    let _ = std::io::stdout().flush();
+    crate::output::write_stdout_best_effort(&format!("\r\n{message}\r\n"));
 }
 
 /// Execute `wwpd watch`.
@@ -314,14 +312,14 @@ pub fn run_watch(args: &WatchArgs) -> Result<(), AppError> {
                                 force_predict = false;
                                 need_redraw = false;
                                 if stdout_is_tty && !args.once && !args.json {
-                                    print!("\x1b[2J\x1b[H");
+                                    crate::output::write_stdout_best_effort("\x1b[2J\x1b[H");
                                 }
                                 emit_output(&output, &path, args, color)?;
                                 last_output = Some(output);
                             } else if need_redraw {
                                 if let Some(output) = last_output.as_ref() {
                                     if stdout_is_tty && !args.json {
-                                        print!("\x1b[2J\x1b[H");
+                                        crate::output::write_stdout_best_effort("\x1b[2J\x1b[H");
                                     }
                                     emit_output(output, &path, args, color)?;
                                 }

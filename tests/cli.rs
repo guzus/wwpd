@@ -1366,3 +1366,134 @@ fn online_model_risky_flag_alone_forces_hold() {
     assert!(reasons.iter().any(|reason| reason.starts_with("model:")));
     handle.join().expect("mock server finished");
 }
+
+#[test]
+fn run_propagates_nonzero_child_exit_code_without_error_line() {
+    let dir = TempDir::new("run-exit");
+    let history = dir.path().join("empty-history");
+    fs::create_dir_all(&history).expect("create empty history dir");
+    let history_arg = history.display().to_string();
+    let command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--history-dir",
+            &history_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 7",
+        ],
+        &[],
+    );
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).is_empty(),
+        "spurious error output: {}",
+        stderr(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn piped_output_to_head_does_not_panic_on_broken_pipe() {
+    for args in [
+        "bench --offline",
+        "demo --offline",
+        "suggest --offline --prompt 'The parser test is failing.' --assistant 'Fixed it; tests pass now.'",
+    ] {
+        let script = format!("{BIN} {args} | head -c 1 >/dev/null");
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run shell pipeline");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !err.contains("panicked") && !err.contains("Broken pipe"),
+            "broken pipe panicked for `{args}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn non_fireworks_base_url_never_sends_fireworks_or_nexus_key() {
+    let output = wwpd_with_env(
+        &[
+            "suggest",
+            "--prompt",
+            "hi",
+            "--assistant",
+            "hello",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ],
+        &[("FIREWORKS_API_KEY", "fw-should-not-be-used")],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let err = stderr(&output);
+    assert!(err.contains("no API key found"), "stderr: {err}");
+    assert!(err.contains("OPENAI_API_KEY"), "stderr: {err}");
+    assert!(!err.contains("fw-should-not-be-used"), "stderr: {err}");
+}
+
+#[test]
+fn run_reports_ambiguous_concurrent_sessions_and_disables_auto_injection() {
+    use std::time::{Duration, SystemTime};
+    let dir = TempDir::new("run-ambiguous");
+    let history = dir.path().join("history");
+    fs::create_dir_all(&history).expect("create history dir");
+    let cwd = dir.path().join("work");
+    fs::create_dir_all(&cwd).expect("create cwd");
+    let cwd_str = cwd.display().to_string();
+    let future = SystemTime::now() + Duration::from_secs(60);
+    for name in ["a.jsonl", "b.jsonl"] {
+        let path = history.join(name);
+        let content = [
+            format!(
+                r#"{{"type":"user","cwd":"{cwd_str}","message":{{"role":"user","content":"Fix the parser."}},"timestamp":"2026-03-10T09:00:00Z"}}"#
+            ),
+            r#"{"type":"assistant","message":{"role":"assistant","content":"Done. I updated src/parser.rs and tests should pass now."},"timestamp":"2026-03-10T09:00:05Z"}"#.to_owned(),
+        ]
+        .join("\n");
+        fs::write(&path, content).expect("write session");
+        let file = fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open session");
+        file.set_modified(future).expect("set future mtime");
+    }
+    let history_arg = history.display().to_string();
+    let mut command = wwpd_command(
+        &[
+            "run",
+            "--offline",
+            "--auto",
+            "--auto-delay-ms",
+            "100",
+            "--idle-ms",
+            "50",
+            "--history-dir",
+            &history_arg,
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 0.5",
+        ],
+        &[],
+    );
+    command.current_dir(&cwd);
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    let text = stdout(&output);
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {text}",
+        stderr(&output)
+    );
+    assert!(
+        text.contains("ambiguous concurrent Claude sessions; pass --session <path> to bind"),
+        "stdout: {text}"
+    );
+    assert!(!text.contains("AUTO-SENT"), "stdout: {text}");
+}

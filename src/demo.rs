@@ -400,16 +400,18 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         } else {
             "online"
         };
-        println!(
+        crate::output::writeln_stdout(&format!(
             "{title} · persona: {} · mode: {mode} · autopilot: {} · countdown: {}ms",
             args.persona,
             if auto_enabled { "ON" } else { "OFF" },
             args.delay_ms
-        );
+        ))?;
         if fell_back_to_offline {
-            println!("note: no API key available — using the deterministic offline predictor");
+            crate::output::writeln_stdout(
+                "note: no API key available — using the deterministic offline predictor",
+            )?;
         }
-        println!();
+        crate::output::writeln_stdout("")?;
     }
 
     for (index, turn) in turns.iter().enumerate() {
@@ -469,8 +471,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
             if let Some(items) = compare.as_ref() {
                 print_compare(items, color, &mut text);
             }
-            print!("{text}");
-            let _ = std::io::stdout().flush();
+            crate::output::write_stdout(&text)?;
         }
 
         if is_hold {
@@ -485,9 +486,9 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
             };
             if !args.json {
                 let header = paint("[HOLD — WWPD AUTOPILOT DISENGAGED]", "\x1b[31;1m", color);
-                println!("  {header}");
+                crate::output::writeln_stdout(&format!("  {header}"))?;
                 if output.gate.categories.is_empty() {
-                    println!("    risk gate returned [HOLD]");
+                    crate::output::writeln_stdout("    risk gate returned [HOLD]")?;
                 } else {
                     let categories = output
                         .gate
@@ -496,12 +497,12 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                         .map(|category| category.label())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    println!("    hazards: {categories}");
+                    crate::output::writeln_stdout(&format!("    hazards: {categories}"))?;
                 }
                 for reason in &output.gate.reasons {
-                    println!("    - {reason}");
+                    crate::output::writeln_stdout(&format!("    - {reason}"))?;
                 }
-                println!("    ✖ no prompt sent — human takeover required");
+                crate::output::writeln_stdout("    ✖ no prompt sent — human takeover required")?;
             }
         } else if auto_enabled && autopilot_enabled {
             let outcome = if animate {
@@ -520,17 +521,17 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                             .first()
                             .map(|suggestion| suggestion.text.as_str())
                             .unwrap_or("");
-                        println!(
+                        crate::output::writeln_stdout(&format!(
                             "  {} ({}ms countdown) -> \"{top}\"",
                             paint("✔ AUTO-SENT", "\x1b[32;1m", color),
                             args.delay_ms
-                        );
+                        ))?;
                     }
                 }
                 CountdownOutcome::Canceled => {
                     action = "auto_canceled".to_owned();
                     if !args.json {
-                        println!("  ✖ auto-send canceled — manual control");
+                        crate::output::writeln_stdout("  ✖ auto-send canceled — manual control")?;
                     }
                 }
             }
@@ -545,25 +546,25 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                             .map(|suggestion| suggestion.text.as_str())
                             .unwrap_or("");
                         action = "manual_sent".to_owned();
-                        println!("  ✔ MANUAL SENT -> \"{top}\"");
+                        crate::output::writeln_stdout(&format!("  ✔ MANUAL SENT -> \"{top}\""))?;
                     }
                     None => {
                         action = "skipped".to_owned();
-                        println!("  ✖ skipped — manual control");
+                        crate::output::writeln_stdout("  ✖ skipped — manual control")?;
                     }
                 }
             } else {
                 action = "manual".to_owned();
                 if !args.json {
-                    println!(
-                        "  manual mode — autopilot is OFF (top suggestion ready; use --auto for hands-free)"
-                    );
+                    crate::output::writeln_stdout(
+                        "  manual mode — autopilot is OFF (top suggestion ready; use --auto for hands-free)",
+                    )?;
                 }
             }
         }
 
         if !args.json {
-            println!();
+            crate::output::writeln_stdout("")?;
         }
 
         results.push(DemoTurnResult {
@@ -662,7 +663,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
     if args.json {
         let json = serde_json::to_string_pretty(&report)
             .map_err(|err| AppError::Predict(format!("could not serialize demo report: {err}")))?;
-        println!("{json}");
+        crate::output::writeln_stdout(&json)?;
     } else {
         let mut summary = String::new();
         let disengaged = if autopilot_disengaged { "YES" } else { "NO" };
@@ -687,8 +688,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
             report.hold_blocks,
             report.hold_turns,
         );
-        print!("{summary}");
-        let _ = std::io::stdout().flush();
+        crate::output::write_stdout(&summary)?;
     }
 
     Ok(())

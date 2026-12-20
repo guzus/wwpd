@@ -34,6 +34,9 @@ pub enum AppError {
 
     #[error("{0}")]
     Predict(String),
+
+    #[error("child process exited with code {0}")]
+    ChildExit(i32),
 }
 
 impl AppError {
@@ -53,6 +56,8 @@ impl AppError {
         match self {
             Self::Client(_) | Self::Io { .. } | Self::Predict(_) => 1,
             Self::Config(_) | Self::Transcript(_) | Self::Persona(_) | Self::Usage(_) => 2,
+            Self::ChildExit(code) if (1..=255).contains(code) => *code as u8,
+            Self::ChildExit(_) => 1,
         }
     }
 }

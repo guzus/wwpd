@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::config::ApiKey;
+use crate::config::{sanitize_url_for_display, validate_base_url, ApiKey};
 
 /// Minimum completion budget for the Fireworks Nexus `auto` router.
 /// Reasoning tokens count toward this budget on some open models.
@@ -114,9 +114,10 @@ impl HttpPredictor {
     /// Call an OpenAI-compatible `/chat/completions` endpoint.
     pub fn complete(&self, req: &CompletionRequest<'_>) -> Result<CompletionResponse, ClientError> {
         let base_url = req.base_url.trim();
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        if let Err(reason) = validate_base_url(base_url) {
             return Err(ClientError::InvalidRequest(format!(
-                "base URL `{base_url}` must start with http:// or https://"
+                "base URL `{}` is invalid: {reason}",
+                sanitize_url_for_display(base_url)
             )));
         }
         if req.model.trim().is_empty() {
@@ -126,6 +127,7 @@ impl HttpPredictor {
         }
 
         let url = chat_completions_url(base_url);
+        let display_url = sanitize_url_for_display(&url);
         let body = build_request_body(
             req.model.trim(),
             req.system_prompt,
@@ -150,7 +152,7 @@ impl HttpPredictor {
                 let raw =
                     read_limited(response.into_reader(), MAX_RESPONSE_BYTES).map_err(|err| {
                         ClientError::Transport {
-                            url: url.clone(),
+                            url: display_url.clone(),
                             message: sanitize_error(
                                 &format!("could not read response body: {err}"),
                                 secret,
@@ -174,7 +176,7 @@ impl HttpPredictor {
                 })
             }
             Err(ureq::Error::Transport(transport)) => Err(ClientError::Transport {
-                url,
+                url: display_url,
                 message: sanitize_error(&transport.to_string(), secret),
             }),
         }
@@ -238,17 +240,27 @@ fn error_message_from_body(raw: &str, secret: &str) -> String {
 fn sanitize_error(message: &str, secret: &str) -> String {
     static BEARER_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+\S+").ok());
+    static URL_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"(?i)https?://[^\s]+").ok());
 
     let without_secret = if secret.is_empty() {
         message.to_owned()
     } else {
         message.replace(secret, "[REDACTED]")
     };
-    let without_bearer = match BEARER_RE.as_ref() {
+    let without_urls = match URL_RE.as_ref() {
         Some(re) => re
-            .replace_all(&without_secret, "Bearer [REDACTED]")
+            .replace_all(&without_secret, |caps: &regex::Captures<'_>| {
+                sanitize_url_for_display(&caps[0])
+            })
             .into_owned(),
         None => without_secret,
+    };
+    let without_bearer = match BEARER_RE.as_ref() {
+        Some(re) => re
+            .replace_all(&without_urls, "Bearer [REDACTED]")
+            .into_owned(),
+        None => without_urls,
     };
     let collapsed = without_bearer
         .split_whitespace()
@@ -601,16 +613,45 @@ mod tests {
     #[test]
     fn rejects_non_http_base_urls_before_network() {
         let key = dummy_key();
+        for base_url in [
+            "api.fireworks.ai/inference/v1",
+            "http://example.com/v1",
+            "http://user:secret@example.com/v1?token=leak",
+            "ftp://example.com/v1",
+        ] {
+            let request = CompletionRequest {
+                base_url,
+                api_key: &key,
+                model: "auto",
+                system_prompt: "s",
+                user_prompt: "u",
+                max_tokens: 2048,
+            };
+            let err = chat_completion(&request).expect_err("invalid base url");
+            assert!(matches!(err, ClientError::InvalidRequest(_)));
+            let message = err.to_string();
+            assert!(!message.contains("secret"), "{message}");
+            assert!(!message.contains("leak"), "{message}");
+        }
+    }
+
+    #[test]
+    fn transport_error_url_strips_userinfo_query_and_fragment() {
+        let key = dummy_key();
         let request = CompletionRequest {
-            base_url: "api.fireworks.ai/inference/v1",
+            base_url: "http://user:secret@127.0.0.1:9/v1?api_key=leaked#frag",
             api_key: &key,
             model: "auto",
             system_prompt: "s",
             user_prompt: "u",
             max_tokens: 2048,
         };
-        let err = chat_completion(&request).expect_err("invalid base url");
-        assert!(matches!(err, ClientError::InvalidRequest(_)));
+        let err = chat_completion(&request).expect_err("connection refused");
+        let message = err.to_string();
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("leaked"), "{message}");
+        assert!(!message.contains("frag"), "{message}");
+        assert!(!message.contains("dummy-test-key-not-real"), "{message}");
     }
 
     #[test]

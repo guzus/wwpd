@@ -6,6 +6,8 @@
 //! for the current transcript, only when it belongs to an earlier turn).
 
 use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -133,17 +135,12 @@ struct IndexedDoc {
 #[derive(Debug, Clone, Default)]
 pub struct Bm25Index {
     docs: Vec<IndexedDoc>,
-    df: HashMap<String, usize>,
-    avgdl: f64,
 }
 
 impl Bm25Index {
     /// Build an index from examples.
     pub fn build(examples: Vec<StyleExample>) -> Self {
         let mut docs = Vec::with_capacity(examples.len());
-        let mut df: HashMap<String, usize> = HashMap::new();
-        let mut total_length = 0.0;
-
         for example in examples {
             let mut term_freqs: HashMap<String, f64> = HashMap::new();
             for token in tokenize(&example.prompt) {
@@ -153,23 +150,13 @@ impl Bm25Index {
                 *term_freqs.entry(token).or_insert(0.0) += CONTEXT_WEIGHT;
             }
             let length: f64 = term_freqs.values().sum();
-            for term in term_freqs.keys() {
-                *df.entry(term.clone()).or_insert(0) += 1;
-            }
-            total_length += length;
             docs.push(IndexedDoc {
                 example,
                 term_freqs,
                 length,
             });
         }
-
-        let avgdl = if docs.is_empty() {
-            0.0
-        } else {
-            total_length / docs.len() as f64
-        };
-        Self { docs, df, avgdl }
+        Self { docs }
     }
 
     /// Number of indexed examples.
@@ -184,6 +171,9 @@ impl Bm25Index {
 
     /// Return the top `top_k` eligible examples ranked by BM25 score.
     ///
+    /// BM25 statistics (`df`, corpus size `N`, and `avgdl`) are computed
+    /// strictly over the eligible filtered documents so future or otherwise
+    /// filtered-out documents cannot change earlier scores or rankings.
     /// Examples with a score of zero are omitted. Ties are broken by recency,
     /// then source path and turn index for deterministic output.
     pub fn search(
@@ -196,31 +186,43 @@ impl Bm25Index {
             return Vec::new();
         }
 
-        let mut query_terms: HashSet<String> = HashSet::new();
-        for token in tokenize(query) {
-            if self.df.contains_key(&token) {
-                query_terms.insert(token);
-            }
-        }
+        let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
         if query_terms.is_empty() {
             return Vec::new();
         }
 
-        let n = self.docs.len() as f64;
-        let idf: HashMap<&str, f64> = query_terms
+        let eligible: Vec<&IndexedDoc> = self
+            .docs
             .iter()
-            .filter_map(|term| {
-                let df = *self.df.get(term)? as f64;
+            .filter(|doc| filter.is_eligible(&doc.example))
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+
+        let n = eligible.len() as f64;
+        let mut df: HashMap<&str, usize> = HashMap::new();
+        let mut total_length = 0.0;
+        for doc in &eligible {
+            total_length += doc.length;
+            for term in &query_terms {
+                if doc.term_freqs.get(term).is_some_and(|tf| *tf > 0.0) {
+                    *df.entry(term.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let avgdl = total_length / n;
+        let idf: HashMap<&str, f64> = df
+            .iter()
+            .map(|(term, count)| {
+                let df = *count as f64;
                 let value = (((n - df + 0.5) / (df + 0.5)) + 1.0).ln();
-                Some((term.as_str(), value))
+                (*term, value)
             })
             .collect();
 
         let mut hits: Vec<RetrievedExample> = Vec::new();
-        for doc in &self.docs {
-            if !filter.is_eligible(&doc.example) {
-                continue;
-            }
+        for doc in eligible {
             let mut score = 0.0;
             for (term, term_idf) in &idf {
                 let Some(&tf) = doc.term_freqs.get(*term) else {
@@ -229,8 +231,8 @@ impl Bm25Index {
                 if tf <= 0.0 {
                     continue;
                 }
-                let length_norm = if self.avgdl > 0.0 {
-                    1.0 - B + B * doc.length / self.avgdl
+                let length_norm = if avgdl > 0.0 {
+                    1.0 - B + B * doc.length / avgdl
                 } else {
                     1.0
                 };
@@ -311,9 +313,25 @@ pub fn examples_from_transcript(transcript: &Transcript, source: &Path) -> Vec<S
     examples
 }
 
-/// Default Claude Code history directory (`~/.claude/projects`).
+/// Default Claude Code history directory.
+///
+/// Honors `CLAUDE_CONFIG_DIR` first (`$CLAUDE_CONFIG_DIR/projects`), falling
+/// back to `~/.claude/projects`.
 pub fn default_history_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".claude").join("projects"))
+    let config_dir = env::var_os("CLAUDE_CONFIG_DIR");
+    default_history_dir_with(config_dir.as_deref(), dirs::home_dir().as_deref())
+}
+
+fn default_history_dir_with(
+    claude_config_dir: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = claude_config_dir {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir).join("projects"));
+        }
+    }
+    home.map(|home| home.join(".claude").join("projects"))
 }
 
 /// Summary of loading the history directory into an index.
@@ -654,5 +672,106 @@ mod tests {
         assert!(loaded.index.is_empty());
         assert_eq!(loaded.files_found, 0);
         assert_eq!(loaded.examples_indexed, 0);
+    }
+
+    #[test]
+    fn bm25_statistics_use_only_eligible_documents() {
+        let past = vec![
+            example(
+                "Run cargo test and show the parser failure",
+                "I changed the parser and tests pass now.",
+                Some(ts(9, 0)),
+                "/h/a.jsonl",
+                0,
+            ),
+            example(
+                "Add a regression test for the parser bug",
+                "The parser rejected empty lines.",
+                Some(ts(9, 5)),
+                "/h/b.jsonl",
+                0,
+            ),
+            example(
+                "Change the landing page color",
+                "Marketing copy is ready.",
+                Some(ts(9, 10)),
+                "/h/c.jsonl",
+                0,
+            ),
+        ];
+        let future = vec![
+            example(
+                "Run cargo test parser parser parser and more parser tests",
+                "parser parser parser",
+                Some(ts(11, 0)),
+                "/h/future1.jsonl",
+                0,
+            ),
+            example(
+                "Run cargo test with parser coverage",
+                "parser parser",
+                Some(ts(11, 5)),
+                "/h/future2.jsonl",
+                0,
+            ),
+            example(
+                "Another parser cargo test command",
+                "",
+                Some(ts(11, 10)),
+                "/h/future3.jsonl",
+                0,
+            ),
+        ];
+        let filter = SearchFilter::before(ts(10, 0));
+        let baseline = Bm25Index::build(past.clone()).search("cargo test parser", 5, &filter);
+
+        let mut extended_docs = past.clone();
+        extended_docs.extend(future.iter().cloned());
+        let extended = Bm25Index::build(extended_docs).search("cargo test parser", 5, &filter);
+
+        assert_eq!(baseline.len(), extended.len());
+        assert_eq!(baseline.len(), 2);
+        for (before, after) in baseline.iter().zip(extended.iter()) {
+            assert_eq!(before.example.source, after.example.source);
+            assert_eq!(before.example.turn_index, after.example.turn_index);
+            assert!(
+                (before.score - after.score).abs() < 1e-12,
+                "score changed: {} vs {}",
+                before.score,
+                after.score
+            );
+        }
+
+        // Mutating future documents' content must not move earlier scores.
+        let mut mutated_future = future;
+        mutated_future[0].prompt = "totally unrelated future content".to_owned();
+        mutated_future[0].preceding_assistant = "nothing to see".to_owned();
+        let mut mutated_docs = past;
+        mutated_docs.extend(mutated_future);
+        let mutated = Bm25Index::build(mutated_docs).search("cargo test parser", 5, &filter);
+        for (before, after) in baseline.iter().zip(mutated.iter()) {
+            assert_eq!(before.example.source, after.example.source);
+            assert!((before.score - after.score).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn default_history_dir_honors_claude_config_dir_first() {
+        assert_eq!(
+            default_history_dir_with(
+                Some(OsStr::new("/custom/claude")),
+                Some(Path::new("/home/u"))
+            ),
+            Some(PathBuf::from("/custom/claude/projects"))
+        );
+        assert_eq!(
+            default_history_dir_with(Some(OsStr::new("")), Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.claude/projects"))
+        );
+        assert_eq!(
+            default_history_dir_with(None, Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.claude/projects"))
+        );
+        assert_eq!(default_history_dir_with(None, None), None);
     }
 }

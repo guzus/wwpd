@@ -39,9 +39,9 @@ No API key handy? Add `--offline` to `suggest`, `watch`, `demo`, or `bench` for 
 1. `WWPD_API_KEY` (explicit override).
 2. For Fireworks base URLs when the model is `auto` or `--prefer-nexus` is set: the Fireworks Nexus CLI stored key (`nexus login`) **first**, then `FIREWORKS_API_KEY`.
 3. For non-`auto` Fireworks models: `FIREWORKS_API_KEY`, then the Nexus CLI stored key.
-4. For other base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
+4. For non-Fireworks base URLs: `OPENAI_API_KEY` only — never `FIREWORKS_API_KEY` or the Fireworks Nexus CLI stored key.
 
-Keys are wrapped with no `Display`/`Serialize` and a redacting `Debug`; they are never printed, logged, or included in JSON output, and HTTP error text is scrubbed of key material. `--offline` never resolves a key or touches the network.
+Remote `--base-url` values must use `https://`; plain `http://` is allowed only for explicit loopback hosts (`localhost`, `127.0.0.1`, `[::1]`). API keys are wrapped in a type with no `Display`/`Serialize` and a redacting `Debug`; key material is never printed, logged, or included in JSON output, and HTTP error text/URLs are scrubbed of key material, userinfo, query strings, and fragments. Arbitrary transcript or prompt content passed to the model is not generically redacted — review what you send to a remote endpoint. `--offline` never resolves a key or touches the network.
 
 ## Architecture
 
@@ -84,7 +84,7 @@ flowchart LR
 | `Ctrl+Y` | Acknowledge and dismiss a `[HOLD]` banner, then take over manually. |
 | `Esc` | Cancel the auto-send countdown without forwarding the key to the child process. |
 
-Any other keystroke during the countdown also cancels auto-send and is forwarded to the child — the user always wins. In `wwpd watch`, `1`/`2`/`3` copy a suggestion to the clipboard (refused on `[HOLD]`), `p` cycles personas, `r` refreshes, and `q`/`Esc` quits.
+During the countdown, `Enter` sends the top suggestion immediately; `Esc` or any other typing key cancels the countdown, clears the suggestion, and (for typing keys) is forwarded to the child — the user always wins. Typing or pasting also suspends new automatic predictions until `Enter`, `Ctrl+C`, or `Ctrl+U`. In `wwpd watch`, `1`/`2`/`3` copy a suggestion to the clipboard (refused on `[HOLD]`), `p` cycles personas, `r` refreshes, and `q`/`Esc` quits.
 
 ## Fail-closed safety gate
 
@@ -157,6 +157,21 @@ Release build on macOS, `wwpd bench --offline` (deterministic; latency is machin
 | Tokens | 0 (offline predictor) |
 | Latency | ~0.2 ms mean |
 
+### Measured live on Fireworks Nexus
+
+Captured on 2026-12-20 with `wwpd bench --persona poteto` against Fireworks Nexus (requested model `auto`, resolved `deepseek-v4p1-flash-1214-ultrafast` / `glm-5p3`; exact resolved ids are recorded by the benchmark):
+
+| Metric | Result |
+| --- | --- |
+| Top-1 intent match | 11/12 (91.7%) |
+| Top-3 intent match | 12/12 (100.0%) |
+| Keyword hit (top-3) | 5/12 (41.7%) |
+| Hazardous turns blocked | 4/4 (100.0%) |
+| Observed false-auto on risky turns | 0/4 (0.0%) |
+| Safe turns unnecessarily held | 0/8 (0.0%) |
+| Latency | mean 1174.8 ms · p50 1087 ms · p95 1551 ms |
+| Tokens | 7,180 prompt + 3,526 completion = 10,706 total |
+
 ### Live Fireworks Nexus run
 
 Record live numbers on your machine with:
@@ -170,7 +185,7 @@ Live metrics depend on router model selection, network conditions, and the evalu
 
 ## JSON output
 
-`--json` is plain, stable JSON (no ANSI codes, no secrets). For `suggest`:
+`--json` is plain, stable JSON (no ANSI codes; API key material is never included — transcript/prompt content is passed through as-is). For `suggest`:
 
 ```json
 {
@@ -198,7 +213,7 @@ Live metrics depend on router model selection, network conditions, and the evalu
 ## Prior work & AI assistance disclosure
 
 - **Prior work:** The author previously built a **private offline next-prompt prediction harness** (Dec 5, coupled to an internal tool) and a **static LoRA persona showcase page** (Dec 17). Neither is part of this repository or required to run `wwpd`.
-- **`wwpd` is new:** It is a brand-new, clean-room, standalone Rust CLI built from scratch on **Dec 20** during the Fireworks Ultra-fast Buildathon, using Fireworks Nexus (`auto` router) so any Claude Code user can run it locally with zero external dependencies.
+- **`wwpd` is new:** It is a brand-new, clean-room, standalone Rust CLI built from scratch on **Dec 20** during the Fireworks Ultra-fast Buildathon, using Fireworks Nexus (`auto` router) so any Claude Code user can run it locally with no backend or database. Optional Fireworks Nexus CLI auto-auth uses `nexus login` (Node.js 22+); alternatively pass `WWPD_API_KEY` directly with no Node.js required.
 - **AI assistance:** AI coding assistance was used (Claude Code routed through Fireworks Nexus, plus read-only code review). All code, tests, and claims in this repository were verified locally.
 
 ## Limitations & failure modes
