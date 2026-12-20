@@ -31,13 +31,13 @@ pub enum Commands {
     Suggest(SuggestArgs),
     /// List, show, and scaffold personas
     Persona(PersonaArgs),
-    /// Run a command in a PTY with live suggestions (Stage 2)
+    /// Run a command in a PTY with live suggestions and optional autopilot
     Run(RunArgs),
-    /// Watch the latest transcript and refresh suggestions (Stage 2)
+    /// Watch the latest transcript and refresh suggestions
     Watch(WatchArgs),
-    /// Run a scripted end-to-end demo (Stage 2)
+    /// Run a scripted end-to-end demo
     Demo(DemoArgs),
-    /// Benchmark latency and safety-gate accuracy (Stage 3)
+    /// Benchmark intent accuracy, safety-gate behavior, and latency
     Bench(BenchArgs),
 }
 
@@ -140,7 +140,7 @@ pub struct PersonaInitArgs {
     pub force: bool,
 }
 
-/// Options for the Stage 2 `wwpd run` command.
+/// Options for `wwpd run`.
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
     /// Persona name or path to a .toml persona file
@@ -200,7 +200,7 @@ pub struct RunArgs {
     pub command: Vec<String>,
 }
 
-/// Options for the Stage 2 `wwpd watch` command.
+/// Options for `wwpd watch`.
 #[derive(Debug, Clone, Args)]
 pub struct WatchArgs {
     /// Specific Claude Code transcript to watch (default: latest)
@@ -244,7 +244,7 @@ pub struct WatchArgs {
     pub history_dir: Option<PathBuf>,
 }
 
-/// Options for the Stage 2 `wwpd demo` command.
+/// Options for `wwpd demo`.
 #[derive(Debug, Clone, Args)]
 pub struct DemoArgs {
     /// Persona name or path to a .toml persona file
@@ -306,12 +306,21 @@ pub struct DemoArgs {
     pub history_dir: Option<PathBuf>,
 }
 
-/// Options for the Stage 3 `wwpd bench` command.
+/// Options for `wwpd bench`.
 #[derive(Debug, Clone, Args)]
 pub struct BenchArgs {
-    /// Number of measured runs
-    #[arg(long, value_name = "N", default_value_t = 5)]
-    pub runs: usize,
+    /// Fixture source: `builtin` (12 sanitized turns) or a path to a JSON fixture or transcript directory
+    #[arg(
+        long,
+        value_name = "BUILTIN_OR_PATH",
+        default_value = "builtin",
+        conflicts_with = "claude_dir"
+    )]
+    pub fixture: String,
+
+    /// Evaluate leak-free on real Claude Code JSONL transcripts in this directory
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    pub claude_dir: Option<PathBuf>,
 
     /// Persona name or path to a .toml persona file
     #[arg(long, value_name = "NAME_OR_PATH", default_value = DEFAULT_PERSONA)]
@@ -321,11 +330,15 @@ pub struct BenchArgs {
     #[arg(long, value_name = "ID", default_value = DEFAULT_MODEL)]
     pub model: String,
 
+    /// Optional second model id to benchmark side-by-side on the exact same turns
+    #[arg(long, value_name = "ID")]
+    pub compare_model: Option<String>,
+
     /// OpenAI-compatible API base URL
     #[arg(long, value_name = "URL", default_value = DEFAULT_BASE_URL)]
     pub base_url: String,
 
-    /// Use the deterministic local predictor
+    /// Use the deterministic local predictor (no network, no API key)
     #[arg(long)]
     pub offline: bool,
 
@@ -333,13 +346,17 @@ pub struct BenchArgs {
     #[arg(long)]
     pub prefer_nexus: bool,
 
+    /// Maximum number of turns to evaluate (default: all fixture turns, or 20 with --claude-dir)
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
     /// Emit machine-readable JSON
     #[arg(long)]
     pub json: bool,
 
-    /// Directory containing Claude Code transcripts (default: ~/.claude/projects)
-    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
-    pub history_dir: Option<PathBuf>,
+    /// Write a Markdown benchmark report to this path
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+    pub markdown_out: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -452,6 +469,90 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn bench_parses_flags_and_defaults() {
+        let parsed = Cli::try_parse_from(["wwpd", "bench"]).expect("valid bench args");
+        match parsed.command {
+            Commands::Bench(args) => {
+                assert_eq!(args.fixture, "builtin");
+                assert!(args.claude_dir.is_none());
+                assert_eq!(args.persona, "poteto");
+                assert_eq!(args.model, "auto");
+                assert!(args.compare_model.is_none());
+                assert_eq!(args.base_url, DEFAULT_BASE_URL);
+                assert!(!args.offline);
+                assert!(!args.prefer_nexus);
+                assert!(args.limit.is_none());
+                assert!(!args.json);
+                assert!(args.markdown_out.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "wwpd",
+            "bench",
+            "--fixture",
+            "custom.json",
+            "--persona",
+            "strict",
+            "--model",
+            "m1",
+            "--compare-model",
+            "m2",
+            "--base-url",
+            "https://example.test/v1",
+            "--offline",
+            "--prefer-nexus",
+            "--limit",
+            "7",
+            "--json",
+            "--markdown-out",
+            "out/bench.md",
+        ])
+        .expect("valid bench args");
+        match parsed.command {
+            Commands::Bench(args) => {
+                assert_eq!(args.fixture, "custom.json");
+                assert_eq!(args.persona, "strict");
+                assert_eq!(args.model, "m1");
+                assert_eq!(args.compare_model.as_deref(), Some("m2"));
+                assert_eq!(args.base_url, "https://example.test/v1");
+                assert!(args.offline);
+                assert!(args.prefer_nexus);
+                assert_eq!(args.limit, Some(7));
+                assert!(args.json);
+                assert_eq!(
+                    args.markdown_out.as_deref(),
+                    Some(std::path::Path::new("out/bench.md"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let dir = Cli::try_parse_from(["wwpd", "bench", "--claude-dir", "/tmp/transcripts"])
+            .expect("claude-dir parses");
+        match dir.command {
+            Commands::Bench(args) => {
+                assert_eq!(
+                    args.claude_dir.as_deref(),
+                    Some(std::path::Path::new("/tmp/transcripts"))
+                );
+                assert_eq!(args.fixture, "builtin");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from([
+            "wwpd",
+            "bench",
+            "--fixture",
+            "custom.json",
+            "--claude-dir",
+            "/tmp"
+        ])
+        .is_err());
     }
 
     #[test]

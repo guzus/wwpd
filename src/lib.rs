@@ -5,11 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod cli;
 pub mod client;
 pub mod config;
 pub mod demo;
 pub mod error;
+pub mod fixtures;
 pub mod persona;
 pub mod pty;
 pub mod retrieval;

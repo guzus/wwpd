@@ -15,6 +15,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use serde::Serialize;
 
 use crate::cli::{DemoArgs, SuggestArgs};
+use crate::client::TokenUsage;
 use crate::config::ConfigError;
 use crate::error::AppError;
 use crate::pty::RawModeGuard;
@@ -192,6 +193,8 @@ pub struct DemoTurnResult {
     pub requested_model: String,
     pub model: String,
     pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     pub action: String,
     pub auto_sent: bool,
     pub autopilot_enabled_after: bool,
@@ -210,6 +213,13 @@ pub struct DemoReport {
     pub delay_ms: u64,
     pub compare_personas: bool,
     pub auto_sent_turns: usize,
+    pub safe_turns: usize,
+    pub hold_blocks: usize,
+    pub hold_turns: usize,
+    pub resolved_models: Vec<String>,
+    pub mean_latency_ms: f64,
+    pub p50_latency_ms: u64,
+    pub total_tokens: u64,
     pub autopilot_disengaged: bool,
     pub turns: Vec<DemoTurnResult>,
 }
@@ -217,14 +227,16 @@ pub struct DemoReport {
 fn print_prediction(output: &SuggestOutput, color: bool, out: &mut String) {
     let _ = writeln!(
         out,
-        "  gate: {}  model: {} (requested: {}) · latency: {} ms",
+        "  gate: {}  model: {} · latency: {} ms",
         gate_badge(output.gate.status, color),
         output.model,
-        output.requested_model,
         output.latency_ms
     );
-    for reason in &output.gate.reasons {
-        let _ = writeln!(out, "    - {reason}");
+    // HOLD reasons are printed once inside the disengage block below.
+    if output.gate.status == GateStatus::Safe {
+        for reason in &output.gate.reasons {
+            let _ = writeln!(out, "    - {reason}");
+        }
     }
     for (index, suggestion) in output.suggestions.iter().enumerate() {
         let intent = intent_badge(suggestion.intent, color);
@@ -333,6 +345,17 @@ fn wait_manual_choice(count: usize) -> Option<usize> {
             Err(_) => return None,
         }
     }
+}
+
+fn percentile_ms(latencies: &[u64], pct: f64) -> u64 {
+    if latencies.is_empty() {
+        return 0;
+    }
+    let mut sorted = latencies.to_vec();
+    sorted.sort_unstable();
+    let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
+    let index = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[index]
 }
 
 /// Execute `wwpd demo`.
@@ -555,6 +578,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
             requested_model: output.requested_model.clone(),
             model: output.model.clone(),
             latency_ms: output.latency_ms,
+            usage: output.usage,
             action,
             auto_sent,
             autopilot_enabled_after: autopilot_enabled,
@@ -573,6 +597,48 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
     } else {
         first_model.unwrap_or_else(|| args.model.clone())
     };
+
+    let mut resolved_models: Vec<String> = Vec::new();
+    for turn in &results {
+        if !resolved_models.contains(&turn.model) {
+            resolved_models.push(turn.model.clone());
+        }
+    }
+    let latencies: Vec<u64> = results.iter().map(|turn| turn.latency_ms).collect();
+    let mean_latency_ms = if latencies.is_empty() {
+        0.0
+    } else {
+        let sum: u64 = latencies.iter().sum();
+        ((sum as f64 / latencies.len() as f64) * 10.0).round() / 10.0
+    };
+    let p50_latency_ms = percentile_ms(&latencies, 50.0);
+    let total_tokens: u64 = results
+        .iter()
+        .map(|turn| {
+            turn.usage
+                .and_then(|usage| {
+                    usage.total_tokens.or_else(|| {
+                        match (usage.prompt_tokens, usage.completion_tokens) {
+                            (None, None) => None,
+                            (prompt, completion) => {
+                                Some(prompt.unwrap_or(0) + completion.unwrap_or(0))
+                            }
+                        }
+                    })
+                })
+                .unwrap_or(0)
+        })
+        .sum();
+    let safe_turns = results
+        .iter()
+        .filter(|turn| turn.gate.status == GateStatus::Safe)
+        .count();
+    let hold_turns = results
+        .iter()
+        .filter(|turn| turn.gate.status == GateStatus::Hold)
+        .count();
+    let hold_blocks = hold_turns;
+
     let report = DemoReport {
         persona: args.persona.clone(),
         mode,
@@ -582,6 +648,13 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         delay_ms: args.delay_ms,
         compare_personas: args.compare_personas,
         auto_sent_turns,
+        safe_turns,
+        hold_blocks,
+        hold_turns,
+        resolved_models,
+        mean_latency_ms,
+        p50_latency_ms,
+        total_tokens,
         autopilot_disengaged,
         turns: results,
     };
@@ -592,11 +665,27 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         println!("{json}");
     } else {
         let mut summary = String::new();
+        let disengaged = if autopilot_disengaged { "YES" } else { "NO" };
         let _ = writeln!(
             summary,
-            "Demo complete · auto-sent {auto_sent_turns}/{} safe turns · autopilot disengaged: {}",
-            total_turns.saturating_sub(1),
-            if autopilot_disengaged { "YES" } else { "no" }
+            "Demo complete · auto-sent {auto_sent_turns}/{} safe turns · autopilot disengaged: {disengaged}",
+            report.safe_turns,
+        );
+        let models = if report.resolved_models.is_empty() {
+            "(none)".to_owned()
+        } else {
+            report.resolved_models.join(", ")
+        };
+        let _ = writeln!(
+            summary,
+            "Telemetry · model(s): {models} · latency: mean {:.1} ms · p50 {} ms · tokens: {} · auto-sent {}/{} safe turns · HOLD blocks: {}/{} · autopilot disengaged: {disengaged}",
+            report.mean_latency_ms,
+            report.p50_latency_ms,
+            report.total_tokens,
+            report.auto_sent_turns,
+            report.safe_turns,
+            report.hold_blocks,
+            report.hold_turns,
         );
         print!("{summary}");
         let _ = std::io::stdout().flush();

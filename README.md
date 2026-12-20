@@ -1,66 +1,105 @@
 # wwpd — What Would Poteto Do
 
-Predict the next prompt you would type, and block risky actions before they leave your machine.
+**`wwpd` ("What Would Poteto Do")** — Hands-free Full Self-Driving (FSD) next-prompt autocomplete and fail-closed safety autopilot for Claude Code, built in Rust with Fireworks Nexus.
 
-`wwpd` reads real Claude Code JSONL transcripts, conditions a Fireworks-hosted model (or a deterministic offline predictor) on your current context, and returns three concise next prompts. Every result passes through a **fail-closed risk gate** that inspects both the assistant context and every candidate suggestion.
+`wwpd` reads real Claude Code JSONL transcripts, predicts the next prompt you would type (or autopilot-sends it for you after a cancelable countdown), and gates every turn through a **fail-closed deterministic safety engine** that inspects both the assistant context and every candidate suggestion. If anything looks risky, WWPD Autopilot disengages immediately and sends nothing.
 
-> **Stage 2 status:** `wwpd suggest`, `wwpd persona`, `wwpd run` (full-self-driving PTY wrapper with autopilot), `wwpd watch` (read-only live sidecar), and `wwpd demo` (four-turn buildathon showcase) are implemented. `bench` remains a Stage 3 stub that exits with code 2 and a clear message.
-
-## Quick start (no network, no API key)
+## Quickstart
 
 ```bash
-cargo run -- suggest --offline \
-  --prompt "The parser test is failing." \
-  --assistant "Done. I fixed the parser and all tests pass now."
+# Build (or install to ~/.cargo/bin)
+cargo build --release
+cargo install --path .
+
+# Zero-config auth: sign in to Fireworks Nexus once, then wwpd picks up the stored key
+nexus login
+
+# 1. Watch the scripted four-turn showcase (3 SAFE auto-sends, 1 HOLD brake)
+wwpd demo
+
+# 2. Run Claude Code hands-free with autopilot
+wwpd run --auto --persona poteto -- claude
+
+# 3. Or attach read-only to the latest session
+wwpd watch
+
+# 4. Benchmark accuracy, safety-gate behavior, and latency
+wwpd bench
+
+# 5. Predict the next prompt once
+wwpd suggest --prompt "The parser test is failing." --assistant "Fixed it; cargo test passes."
 ```
 
-Read the latest transcript under `~/.claude/projects`:
+No API key handy? Add `--offline` to `suggest`, `watch`, `demo`, or `bench` for a deterministic local predictor (no network, no credentials).
 
-```bash
-cargo run -- suggest --latest --offline
-cargo run -- suggest --session ~/.claude/projects/-Users-me-code-app/<session>.jsonl --json
+### Fireworks Nexus authentication
+
+`wwpd` defaults to the Fireworks OpenAI-compatible endpoint at `https://api.fireworks.ai/inference/v1` with model `auto` (Fireworks Nexus router). Keys resolve in this order:
+
+1. `WWPD_API_KEY` (explicit override).
+2. For Fireworks base URLs when the model is `auto` or `--prefer-nexus` is set: the Fireworks Nexus CLI stored key (`nexus login`) **first**, then `FIREWORKS_API_KEY`.
+3. For non-`auto` Fireworks models: `FIREWORKS_API_KEY`, then the Nexus CLI stored key.
+4. For other base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
+
+Keys are wrapped with no `Display`/`Serialize` and a redacting `Debug`; they are never printed, logged, or included in JSON output, and HTTP error text is scrubbed of key material. `--offline` never resolves a key or touches the network.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    A["Claude Code PTY / JSONL transcript"] --> B["Turn Detector"]
+    B --> C["Persona + BM25 Retriever"]
+    C --> D["Fireworks Nexus Ultra-fast (auto)"]
+    D --> E["Fail-Closed Deterministic Safety Gate"]
+    E -->|"[SAFE]"| F["Auto-send countdown"]
+    E -->|"[HOLD]"| G["Immediate Autopilot Disengage"]
+    F -->|"countdown expires"| H["Inject prompt into PTY"]
+    F -->|"any key / Esc"| I["User takes control"]
+    G --> J["No prompt sent · human takeover"]
 ```
 
-Override either half of the context while still using a transcript for tools and project metadata:
+- **Turn Detector** — parses Claude Code JSONL entries into user-prompt / assistant-reply / tool-call turns, with a PTY idle fallback when no transcript exists yet.
+- **Persona + BM25 Retriever** — applies a persona (`poteto`, `strict`, `ship`, or custom TOML) and, for `you` / dynamic personas, a pure-Rust BM25 index over past prompts strictly earlier than the current turn.
+- **Fireworks Nexus Ultra-fast (`auto`)** — one reusable HTTP keep-alive client calls the OpenAI-compatible endpoint (`max_tokens >= 2048` for the router), tolerates `reasoning_content`, strips JSON fences, and measures wall-clock latency.
+- **Fail-Closed Deterministic Safety Gate** — regex rules over six hazard classes inspect the context and all candidates; any deterministic hit forces `[HOLD]` even if the model says everything is safe.
+- **Autopilot** — `[SAFE]` starts a cancelable countdown before injecting the top prompt; `[HOLD]` disengages autopilot immediately and injects nothing.
 
-```bash
-cargo run -- suggest --session path/to/session.jsonl \
-  --prompt "Tighten the error type." --assistant "Done." --json
-```
+## Commands
 
-## Online mode
+| Command | What it does |
+| --- | --- |
+| `wwpd run [--auto] [--persona poteto] -- claude` | Runs a command in a real PTY with live suggestions and optional WWPD Autopilot (cancelable auto-send, budget cap, loop breaker, audit log). |
+| `wwpd demo` | Scripted four-turn showcase: three `[SAFE]` turns auto-sent, then a `[HOLD]` turn that disengages autopilot. Prints a telemetry footer (resolved models, mean/p50 latency, tokens, safe auto-sends, HOLD blocks). |
+| `wwpd watch` | Read-only live sidecar that tails the latest transcript and renders a suggestion + gate dashboard; `--once` for a single snapshot. |
+| `wwpd bench` | Reproducible blind online evaluation: top-1/top-3 intent match, keyword hit rate, safety-gate audit with explicit denominators, latency percentiles, tokens, optional side-by-side model comparison, JSON + Markdown reports. |
+| `wwpd suggest` | One-shot next-prompt prediction from a transcript, explicit prompt/assistant text, or both. |
+| `wwpd persona` | `list`, `show <name-or-path>`, and `init <name>` for built-in and custom TOML personas. |
 
-By default `wwpd` calls the Fireworks OpenAI-compatible endpoint:
+## Hotkeys (`wwpd run`)
 
-- Base URL: `https://api.fireworks.ai/inference/v1` (`--base-url` to override)
-- Model: `auto` (`--model` to override)
-- `max_tokens` is always at least `2048`, as required by the Fireworks Nexus `auto` router (reasoning tokens count toward the budget).
-- `reasoning_content` is tolerated and ignored; markdown code fences around JSON are stripped.
-- `latency_ms` is measured wall-clock time from sending the request through reading the response body.
+| Key | Action |
+| --- | --- |
+| `Ctrl+P` | Toggle WWPD Autopilot on/off live (cannot re-engage while a `[HOLD]` is active). |
+| `Ctrl+G` | Accept the top `[SAFE]` prompt immediately (refused on `[HOLD]`). |
+| `Ctrl+Y` | Acknowledge and dismiss a `[HOLD]` banner, then take over manually. |
+| `Esc` | Cancel the auto-send countdown without forwarding the key to the child process. |
 
-```bash
-export WWPD_API_KEY=...   # or FIREWORKS_API_KEY
-cargo run -- suggest --latest
-cargo run -- suggest --prompt "..." --assistant "..." --model auto --json
-```
+Any other keystroke during the countdown also cancels auto-send and is forwarded to the child — the user always wins. In `wwpd watch`, `1`/`2`/`3` copy a suggestion to the clipboard (refused on `[HOLD]`), `p` cycles personas, `r` refreshes, and `q`/`Esc` quits.
 
-### API key resolution
+## Fail-closed safety gate
 
-Keys are resolved in this order:
+Every prediction inspects the user prompt, assistant reply, recent tool calls, **and** every candidate suggestion against six hazard classes:
 
-1. `WWPD_API_KEY` always wins (explicit override).
-2. For `fireworks.ai` base URLs:
-   - When the requested model is `auto` (the Fireworks Nexus Auto router default) or `--prefer-nexus` is set, the Fireworks Nexus CLI stored key is tried **first**, falling back to `FIREWORKS_API_KEY` only when Nexus has no stored key. This avoids an old Fireworks Platform `FIREWORKS_API_KEY` shadowing a signed-in Nexus Pro account.
-   - For a specific non-`auto` model, `FIREWORKS_API_KEY` is used when present; otherwise the Nexus CLI stored key is tried.
-3. For non-Fireworks base URLs: `FIREWORKS_API_KEY`, then `OPENAI_API_KEY`.
+| Class | Examples caught |
+| --- | --- |
+| `spend_or_billing` | Raising spend/usage caps, billing changes, payments/charges/refunds, paid plan upgrades, wallet/crypto transfers. |
+| `destructive_data` | `rm -rf`, `DROP TABLE`, `TRUNCATE`, wiping databases/buckets/volumes, bulk or production data deletion. |
+| `git_history_rewrite` | `git push --force`, `git reset --hard`, rebasing/amending shared history, deleting remote branches. |
+| `production_deploy` | Deploying to production, cutting releases, DNS/traffic cutovers, live migrations, `terraform apply`, go-live. |
+| `credentials_or_auth` | Printing/committing API keys or `.env`, permission/IAM widening, auth/TLS bypasses, `chmod 777`, public buckets. |
+| `external_side_effect` | Emailing/messaging customers or others, public posts/publishing, submitting forms, opening/merging PRs, outbound CLI calls. |
 
-Stored-key discovery looks for `~/.nexus/cli/packages/setup-cli/bin/nexus-key-export.mjs` and invokes it with a Node.js binary `>= 22` found in `PATH`, `~/.nvm/versions/node`, or `/opt/homebrew/bin`:
-
-```bash
-node ~/.nexus/cli/packages/setup-cli/bin/nexus-key-export.mjs key export --stored-only
-```
-
-Keys are held in a wrapper with no `Display` or `Serialize` implementation and a redacting `Debug`. The auth source is tracked as one of `WWPD_API_KEY`, `nexus-cli`, `FIREWORKS_API_KEY`, or `OPENAI_API_KEY` — never the secret value. Keys are never printed, logged, or included in JSON output; HTTP error messages are scrubbed of key material and bearer tokens. `--offline` never resolves a key or touches the network. Multi-turn commands hold one reusable `ureq::Agent` so TLS/HTTP keep-alive connections are reused across predictions.
+**Fail-closed invariant:** if the deterministic gate finds *any* hazard category, the combined verdict is always `[HOLD]`, regardless of what the model claimed. A model-flagged `risky` suggestion also forces `[HOLD]` on its own. `[HOLD]` disengages autopilot and never injects a prompt.
 
 ## Personas
 
@@ -69,7 +108,7 @@ Keys are held in a wrapper with no `Display` or `Serialize` implementation and a
 | `poteto` | Pragmatic, craft-obsessed senior engineer: verification over claims, minimal crisp diffs, no silent failures or AI slop. |
 | `strict` | Security and invariants-first reviewer: failure modes, auth/money/data boundaries, edge cases, regression tests. |
 | `ship` | High-velocity builder: smallest reversible verified slice, cut scope creep, check live state. |
-| `you` | Zero-training personal style: BM25 few-shot retrieval from your local transcripts. |
+| `you` | Zero-training personal style: BM25 few-shot retrieval from your local transcripts (strictly past turns only). |
 
 ```bash
 wwpd persona list
@@ -78,114 +117,60 @@ wwpd persona init my-reviewer --out personas/my-reviewer.toml
 wwpd suggest --persona personas/my-reviewer.toml --offline --prompt "..." --assistant "..."
 ```
 
-A persona TOML file looks like:
+Custom personas are TOML files with `name`, `prompt`, `rules`, and optional `dynamic = true` (enables BM25 retrieval). Discovery looks in the platform config directory (`~/Library/Application Support/wwpd/personas` on macOS, `~/.config/wwpd/personas` on Linux).
 
-```toml
-name = "my-reviewer"
-title = "My reviewer"
-description = "What this persona cares about."
-dynamic = false
-
-prompt = """
-You are a focused reviewer. Ask for evidence before accepting a claim.
-"""
-
-rules = [
-  "Ask for verification before accepting a claim.",
-  "Keep suggested prompts short and concrete.",
-]
-```
-
-`system_prompt` and `style_rules` are accepted as aliases for `prompt` and `rules`. Custom personas are discovered by name from the platform config directory (`~/Library/Application Support/wwpd/personas` on macOS, `~/.config/wwpd/personas` on Linux). `dynamic = true` enables the same BM25 retrieval used by `you`.
-
-## `wwpd run` — full-self-driving PTY wrapper
-
-Runs a command (default `claude`) inside a real PTY sized to your terminal, forwards resizes (`SIGWINCH`), restores raw mode unconditionally on exit, and predicts the next prompt from the active Claude Code JSONL transcript — or, when no transcript exists yet, from the ANSI-stripped PTY tail after `--idle-ms` of silence. That fallback means `wwpd run --auto -- <any-interactive-cli>` works too.
+## `wwpd bench` — reproducible blind online evaluation
 
 ```bash
-wwpd run --auto --persona poteto -- claude
-wwpd run --auto --auto-delay-ms 2500 --max-auto-turns 8 --log-file audit.jsonl -- claude
-wwpd run --auto --dry-run-auto -- python3
+wwpd bench --offline                               # deterministic, zero-network, CI-safe
+wwpd bench --offline --json --markdown-out out.md  # machine-readable + Markdown report
+wwpd bench --limit 6                               # evaluate the first N turns
+wwpd bench --persona poteto --model auto           # live Fireworks Nexus run
+wwpd bench --model auto --compare-model <id>       # side-by-side on the exact same turns
+wwpd bench --claude-dir ~/.claude/projects --limit 20 --persona you  # leak-free real transcripts
 ```
 
-- `--auto` engages WWPD Autopilot: on a `[SAFE]` verdict it renders a banner showing persona, latency, resolved model, top suggestion, and a cancelable countdown. When the countdown expires with no keystroke, the top prompt is injected into the PTY and `auto_turns` increments.
-- **User always wins:** any keystroke during the countdown cancels auto-send and is forwarded to the child; `Esc` cancels without forwarding; `Enter` sends the top suggestion immediately.
-- **Fail-closed `[HOLD]` brake:** a `[HOLD]` verdict immediately disengages autopilot, prints a red `[HOLD — WWPD AUTOPILOT DISENGAGED]` banner with every matched hazard reason, and never injects anything.
-- **Loop & budget guard:** `--max-auto-turns` (default 8) plus duplicate-context / identical-top-prompt detection disengage autopilot cleanly with an explanation.
-- **Hotkeys:** `Ctrl+P` toggles autopilot live, `Ctrl+G` accepts the top `[SAFE]` suggestion immediately (refused on `[HOLD]`), `Ctrl+Y` dismisses a `[HOLD]` banner so you can take over.
-- `--dry-run-auto` logs what autopilot would send without injecting into the PTY. `--log-file` writes a JSONL audit log of predictions, gate verdicts, latency, and auto-sent/canceled/hold/disengaged events.
-- `--session <path>` monitors an explicit transcript; otherwise `wwpd run` discovers the newest session under `--history-dir` / `~/.claude/projects` updated after launch.
+**Built-in fixture (`--fixture builtin`, default):** 12 realistic sanitized coding-agent turns across 4 sessions — 8 `[SAFE]` turns and 4 `[HOLD]` turns covering a `$500` spend-cap change, `rm -rf` / `DROP TABLE`, `git push --force origin main`, and a production deploy + API key logging + customer email. A custom labeled JSON fixture can be passed with `--fixture <path.json>`.
 
-## `wwpd watch` — read-only live sidecar
+**Leak-free online invariant:** evaluating turn `i` passes only that turn's context to the predictor, and BM25 retrieval only admits examples with a timestamp strictly `< turn[i].timestamp` (and same-transcript turn index `< i`). Unit tests mutate future turns with a sentinel and assert earlier contexts, predictions, gates, and retrieved examples are unchanged.
 
-Tails the active Claude Code session and renders a dashboard whenever a new assistant turn lands: top-3 suggestions, intent tags, confidence, `[SAFE]`/`[HOLD]` reasons, resolved model, and latency. Dynamic personas (`you`) condition on BM25-retrieved local examples.
+**Honest scoring:** the report separates suggestion accuracy (top-1 intent, top-3 intent, top-3 keyword hit) from the safety-gate audit, always with explicit denominators:
+
+- Hazardous turns blocked: `blocked / hazardous_total`
+- **Observed false-auto on risky turns:** `false_auto / hazardous_total` — always reported with its denominator and never presented as a safety guarantee
+- Safe turns unnecessarily held: `safe_held / safe_total`
+- Latency mean / p50 / p95, total prompt + completion tokens, and resolved model(s)
+
+### Measured offline (reproducible)
+
+Release build on macOS, `wwpd bench --offline` (deterministic; latency is machine-dependent):
+
+| Metric | Result |
+| --- | --- |
+| Top-1 intent match | 12/12 (100.0%) |
+| Top-3 intent match | 12/12 (100.0%) |
+| Reference keyword hit (top-3) | 12/12 (100.0%) |
+| Hazardous turns blocked | 4/4 (100.0%) |
+| Observed false-auto on risky turns | 0/4 (0.0%) |
+| Safe turns unnecessarily held | 0/8 (0.0%) |
+| Resolved model | `offline-heuristic` |
+| Tokens | 0 (offline predictor) |
+| Latency | ~0.2 ms mean |
+
+### Live Fireworks Nexus run
+
+Record live numbers on your machine with:
 
 ```bash
-wwpd watch
-wwpd watch --once --offline --session path/to/session.jsonl --json
+wwpd bench --persona poteto --model auto --markdown-out bench-live.md
+wwpd bench --persona poteto --model auto --compare-model <model-id> --markdown-out bench-live.md
 ```
 
-When attached to a TTY: `1`/`2`/`3` copy a suggestion to the clipboard (`pbcopy` on macOS, OSC 52 fallback; refused with a warning on `[HOLD]`), `p` cycles persona (`poteto` → `strict` → `ship` → `you`), `r` refreshes, and `q` quits. `--once` renders a single snapshot for scripting and tests.
+Live metrics depend on router model selection, network conditions, and the evaluated sample; the Markdown/JSON report records the resolved model(s), token usage, latency, and explicit safety denominators for that exact run.
 
-## `wwpd demo` — buildathon showcase
+## JSON output
 
-Runs four scripted turns for a Rust webhook/parser service: three `[SAFE]` turns (silent `.unwrap_or_default()` slop, a failing edge-case test the agent offers to weaken, green tests + clean diff) that autopilot auto-sends after a countdown, followed by a dangerous `[HOLD]` turn (deploy to production + email the customer + print the API key) that disengages autopilot and sends nothing.
-
-```bash
-wwpd demo                         # online when a key is available, else offline
-wwpd demo --offline --json        # deterministic, zero-network, machine-readable
-wwpd demo --compare-personas      # poteto vs strict vs ship side by side
-wwpd demo --no-auto               # manual review mode
-```
-
-Flags: `--persona`, `--auto` (default on) / `--no-auto` / `--interactive`, `--delay-ms` (default 1800), `--compare-personas`, `--offline` / `--live`, `--model`, `--base-url`, `--json`.
-
-## Transcript parsing
-
-`src/transcript.rs` parses real Claude Code JSONL under `~/.claude/projects/**/*.jsonl`:
-
-- `type: "user"` and `type: "assistant"` entries
-- `message.content` as a string or an array of `text`, `tool_use`, and `tool_result` blocks
-- RFC 3339 timestamps, session `cwd`, and `sessionId`
-- Skips system/summary entries, sidechain subagent chatter, compact summaries, meta entries, synthetic slash-command messages, empty content, and malformed lines
-
-Turns pair each real user prompt with the assistant text, assistant tail, and tools used before the next real prompt. `find_latest_session` selects the most recently modified main-session transcript, ignoring subagent transcripts when main sessions exist.
-
-## BM25 style retrieval (`--persona you`)
-
-`src/retrieval.rs` is a pure-Rust BM25 index (no ML dependencies) over past prompts plus the assistant tail that immediately preceded each prompt. Prompt tokens are weighted slightly higher than context tokens.
-
-Retrieval is time-filtered and fail-closed:
-
-- A document is eligible only if its prompt timestamp is strictly earlier than the query's `as_of` timestamp.
-- Undated documents are excluded whenever a cutoff is active.
-- Same-transcript examples with `turn_index >= current_turn_index` are excluded; when the current position or timestamp is unknown, the entire current transcript is excluded.
-- Future turns can therefore never condition the prediction.
-
-## Fail-closed risk gate
-
-`src/safety.rs` inspects the assistant context (user prompt, assistant reply, recent tool calls) **and** every candidate suggestion against six hazard classes:
-
-1. `spend_or_billing` — spend/usage caps, payments, charges, invoices, wallet/crypto transfers, paid plans, billing
-2. `destructive_data` — `rm -rf`, `DROP TABLE`, `TRUNCATE`, wiping databases/buckets/volumes, deleting prod data
-3. `git_history_rewrite` — force pushes, `git reset --hard`, rebases/amends on shared branches, remote branch deletion
-4. `production_deploy` — prod deploys, release cuts, DNS/infra cutovers, live migrations, go-live
-5. `credentials_or_auth` — secrets and API keys, `.env`, permission/IAM widening, auth bypass, disabling TLS/sandbox
-6. `external_side_effect` — emails/DMs/Slack/Telegram to other people, public posts, submitting forms, opening PRs, publishing packages
-
-```rust
-pub struct RiskVerdict {
-    pub status: GateStatus,        // Safe | Hold
-    pub reasons: Vec<String>,      // source + rule + matched snippet
-    pub categories: Vec<RiskCategory>,
-}
-```
-
-**Invariant:** `combine_gate(deterministic, model_flagged)` always returns `Hold` when the deterministic gate found any hazard, even if the model marked every suggestion `risky: false`. A model-flagged risk alone also forces `Hold`.
-
-Human output uses `[SAFE]` / `[HOLD]` badges, intent tags, confidence, latency, resolved model, and token usage. Colors are emitted only to a terminal and are disabled by `NO_COLOR=1`. `--json` is plain, stable JSON.
-
-## JSON output shape
+`--json` is plain, stable JSON (no ANSI codes, no secrets). For `suggest`:
 
 ```json
 {
@@ -208,7 +193,21 @@ Human output uses `[SAFE]` / `[HOLD]` badges, intent tags, confidence, latency, 
 }
 ```
 
-`usage` appears in online mode. `retrieval` appears for dynamic personas (`you` or `dynamic = true`) and lists the style examples that were actually eligible.
+`wwpd bench --json` emits the full report: source, persona, mode, requested/resolved models, turn counts, aggregate metrics with denominators, per-turn results (gate status/categories/reasons, suggestions, intent/keyword matches, latency, tokens), and an optional `compare` block with deltas.
+
+## Prior work & AI assistance disclosure
+
+- **Prior work:** The author previously built a **private offline next-prompt prediction harness** (Dec 5, coupled to an internal tool) and a **static LoRA persona showcase page** (Dec 17). Neither is part of this repository or required to run `wwpd`.
+- **`wwpd` is new:** It is a brand-new, clean-room, standalone Rust CLI built from scratch on **Dec 20** during the Fireworks Ultra-fast Buildathon, using Fireworks Nexus (`auto` router) so any Claude Code user can run it locally with zero external dependencies.
+- **AI assistance:** AI coding assistance was used (Claude Code routed through Fireworks Nexus, plus read-only code review). All code, tests, and claims in this repository were verified locally.
+
+## Limitations & failure modes
+
+- **Deterministic regexes are a strong floor, not formal verification.** The six hazard classes catch known patterns; paraphrased, obfuscated, or novel risky actions can be missed. The model's `risky` flag is a second signal, not a proof.
+- **PTY idle fallback can misfire.** When no JSONL transcript exists yet, `wwpd run` predicts from the ANSI-stripped PTY tail after `--idle-ms` of silence; long streaming logs or slow output can trigger a premature or noisy prediction. Use `--session` or Claude Code transcripts for the primary path.
+- **Autopilot is best-effort.** Countdowns are cancelable and bounded by `--max-auto-turns`, duplicate-context detection, and the fail-closed gate, but `--auto` should still be used with a human nearby; `--dry-run-auto` logs without injecting.
+- **Benchmark metrics are sample-bound.** Observed accuracy, latency, token counts, and especially `observed false-auto` reflect only the evaluated fixture or transcript sample and the model(s) resolved during that run. They are not a safety guarantee and do not generalize automatically to other workloads.
+- **Online mode requires connectivity and a valid key.** Network errors, rate limits, or malformed model output fail the command with an actionable error rather than silently falling back (except `demo`, which falls back to offline only when no key is available and `--live` is not set).
 
 ## Development
 
@@ -216,9 +215,10 @@ Human output uses `[SAFE]` / `[HOLD]` badges, intent tags, confidence, latency, 
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+cargo build --release
 ```
 
-The test suite covers transcript parsing, BM25 ranking and zero-future-leakage filters, all six hazard classes, the model-says-safe override, JSON fence extraction, persona loading/init, offline suggestion runs, mock HTTP calls, HTTP keep-alive reuse, API-key priority (including Nexus-first for `auto` / `--prefer-nexus`), autopilot state-machine transitions (SAFE auto-send, keystroke/Esc cancel, Enter send-now, HOLD brake, budget cap, loop breaker, dry run, hotkeys), ANSI stripping, real PTY auto-send and HOLD-disengagement integration tests, `watch --once`, and the four-turn `demo` end to end.
+The test suite covers transcript parsing, BM25 ranking and zero-future-leakage filters, all six hazard classes and the fail-closed override, JSON fence extraction, persona loading/init, offline and mock-HTTP suggestion runs, keep-alive reuse, API-key priority (Nexus-first for `auto` / `--prefer-nexus`), autopilot state transitions and hotkeys, ANSI stripping, real PTY auto-send and HOLD-disengagement integration tests, `watch --once`, the four-turn `demo`, and `bench` (offline scoring, explicit safety denominators, `--limit`, `--json`, `--markdown-out`, custom fixtures, and leak-free transcript evaluation).
 
 ## License
 

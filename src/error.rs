@@ -34,12 +34,6 @@ pub enum AppError {
 
     #[error("{0}")]
     Predict(String),
-
-    #[error("`wwpd {command}` is not available in this Stage 1 build; it is planned for {stage}.")]
-    NotImplemented {
-        command: &'static str,
-        stage: &'static str,
-    },
 }
 
 impl AppError {
@@ -53,13 +47,12 @@ impl AppError {
 
     /// Stable process exit code for this error class.
     ///
-    /// Usage, configuration, input, and not-implemented errors exit with 2;
+    /// Usage, configuration, and input errors exit with 2;
     /// network, I/O, and model-output errors exit with 1.
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Client(_) | Self::Io { .. } | Self::Predict(_) => 1,
             Self::Config(_) | Self::Transcript(_) | Self::Persona(_) | Self::Usage(_) => 2,
-            Self::NotImplemented { .. } => 2,
         }
     }
 }

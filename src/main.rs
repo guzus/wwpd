@@ -22,9 +22,6 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
         Commands::Run(args) => wwpd::run::run_run(&args),
         Commands::Watch(args) => wwpd::watch::run_watch(&args),
         Commands::Demo(args) => wwpd::demo::run_demo(&args),
-        Commands::Bench(_) => Err(AppError::NotImplemented {
-            command: "bench",
-            stage: "Stage 3",
-        }),
+        Commands::Bench(args) => wwpd::bench::run_bench(&args),
     }
 }
