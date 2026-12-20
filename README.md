@@ -20,7 +20,13 @@ wwpd demo
 # 2. Run Claude Code hands-free with autopilot
 wwpd run --auto --persona poteto -- claude
 
-# 2b. Same thing, but in high-energy streamer mode
+# 2b. Launch an intuitive tmux session with a live WWPD -> Nexus communication feed pane
+wwpd fleet --personas poteto -- claude
+
+# 2c. Spawn a parallel fleet of Poteto and xQc agents at once in tmux + unified feed
+wwpd fleet --personas poteto,xqc,poteto -- claude
+
+# 2d. Same thing in high-energy streamer mode (grounded in xQc's vibe-coding transcripts)
 wwpd run --auto --persona xqc -- claude
 wwpd demo --persona xqc
 
@@ -63,7 +69,7 @@ flowchart LR
 ```
 
 - **Turn Detector** — parses Claude Code JSONL entries into user-prompt / assistant-reply / tool-call turns, with a PTY idle fallback when no transcript exists yet.
-- **Persona + BM25 Retriever** — applies a persona (`poteto`, `xqc`, `strict`, `ship`, or custom TOML) and, for `you` / dynamic personas, a pure-Rust BM25 index over past prompts strictly earlier than the current turn.
+- **Persona + BM25 Retriever** — applies a persona (`poteto`, `xqc`, `strict`, `ship`, or custom TOML), retrieves top-6 primary-source quotes from bundled corpora (`corpora/poteto_tweets.jsonl` — 339 original `@poteto` tweets; `corpora/xqc_vibecoding.jsonl` — 308 chunks from 5 xQc vibe-coding sessions) or any custom `corpus_path`, and for `you` / dynamic personas runs pure-Rust BM25 over your own past prompts strictly earlier than the current turn. Corpus excerpts are strictly isolated from `safety_text()` so historical quotes never trigger false-positive `[HOLD]` blocks.
 - **Fireworks Nexus Ultra-fast (`auto`)** — one reusable HTTP keep-alive client calls the OpenAI-compatible endpoint (`max_tokens >= 2048` for the router), tolerates `reasoning_content`, strips JSON fences, and measures wall-clock latency.
 - **Fail-Closed Deterministic Safety Gate** — regex rules over six hazard classes inspect the context and all candidates; any deterministic hit forces `[HOLD]` even if the model says everything is safe.
 - **Autopilot** — `[SAFE]` starts a cancelable countdown before injecting the top prompt; `[HOLD]` disengages autopilot immediately and injects nothing.
@@ -73,6 +79,8 @@ flowchart LR
 | Command | What it does |
 | --- | --- |
 | `wwpd run [--auto] [--persona poteto] -- claude` | Runs a command in a real PTY with live suggestions and optional WWPD Autopilot (cancelable auto-send, budget cap, loop breaker, audit log). |
+| `wwpd fleet [--personas poteto,xqc] -- claude` | Spawns one Fireworks Nexus session or a parallel fleet of personas inside `tmux`, paired with a live `wwpd feed` communication timeline pane (`--dry-run` prints the tmux plan). |
+| `wwpd feed [label=]path.jsonl ...` | Concise live TUI showing every `WWPD → Nexus` message, latency, `[AUTO-SENT · SAFE]` badge, and `[HOLD · 0 BYTES SENT]` block across one or more sessions. |
 | `wwpd demo` | Scripted four-turn showcase: three `[SAFE]` turns auto-sent, then a `[HOLD]` turn that disengages autopilot. Prints a telemetry footer (resolved models, mean/p50 latency, tokens, safe auto-sends, HOLD blocks). |
 | `wwpd watch` | Read-only live sidecar that tails the latest transcript and renders a suggestion + gate dashboard; `--once` for a single snapshot. |
 | `wwpd bench` | Reproducible blind online evaluation: top-1/top-3 intent match, keyword hit rate, safety-gate audit with explicit denominators, latency percentiles, tokens, optional side-by-side model comparison, JSON + Markdown reports. |
@@ -109,8 +117,8 @@ Every prediction inspects the user prompt, assistant reply, recent tool calls, *
 
 | Name | Focus |
 | --- | --- |
-| `poteto` | Pragmatic, craft-obsessed senior engineer: verification over claims, minimal crisp diffs, no silent failures or AI slop. |
-| `xqc` | High-energy, impatient streamer mode: instant proof, zero excuses, rapid-fire checks ("dud", "no shot", "run it right now", "show me the diff"), loudly shuts down risky prod/billing/secret actions. PG-13, zero profanity. |
+| `poteto` | Pragmatic, craft-obsessed senior engineer grounded via BM25 over 339 original `@poteto` tweets (`corpora/poteto_tweets.jsonl`): verification over claims, minimal crisp diffs, ambitious prompts, no silent failures or AI slop. |
+| `xqc` | High-energy streamer mode grounded via BM25 over 308 chunks (18,270 words) from 5 xQc vibe-coding sessions (`corpora/xqc_vibecoding.jsonl`): instant proof, rapid-fire iteration, zero excuses, loud shutdowns on risky actions (PG-13 output). |
 | `strict` | Security and invariants-first reviewer: failure modes, auth/money/data boundaries, edge cases, regression tests. |
 | `ship` | High-velocity builder: smallest reversible verified slice, cut scope creep, check live state. |
 | `you` | Zero-training personal style: BM25 few-shot retrieval from your local transcripts (strictly past turns only). |

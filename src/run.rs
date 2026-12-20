@@ -1354,9 +1354,17 @@ fn prepare_injection(raw: &str) -> Result<String, String> {
 
 fn append_log(log_file: &mut Option<File>, event: &AuditEvent) {
     if let Some(file) = log_file.as_mut() {
-        if let Ok(line) = serde_json::to_string(event) {
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
+        if let Ok(mut value) = serde_json::to_value(event) {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "ts".to_owned(),
+                    serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
+                );
+            }
+            if let Ok(line) = serde_json::to_string(&value) {
+                let _ = writeln!(file, "{line}");
+                let _ = file.flush();
+            }
         }
     }
 }

@@ -25,5 +25,7 @@ fn dispatch(cli: Cli) -> Result<(), AppError> {
         Commands::Watch(args) => wwpd::watch::run_watch(&args),
         Commands::Demo(args) => wwpd::demo::run_demo(&args),
         Commands::Bench(args) => wwpd::bench::run_bench(&args),
+        Commands::Feed(args) => wwpd::feed::run_feed(&args),
+        Commands::Fleet(args) => wwpd::fleet::run_fleet(&args),
     }
 }

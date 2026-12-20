@@ -35,6 +35,9 @@ pub struct Persona {
     /// When true, few-shot style examples are retrieved from local history.
     #[serde(default)]
     pub dynamic: bool,
+    /// Optional path to a custom primary-source voice corpus (`.jsonl` or plain text/Markdown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_path: Option<PathBuf>,
     /// True for compiled-in personas; never read from TOML.
     #[serde(skip)]
     pub builtin: bool,
@@ -116,7 +119,7 @@ fn poteto() -> Persona {
     Persona {
         name: "poteto".to_owned(),
         title: "Pragmatic, craft-obsessed senior engineer".to_owned(),
-        description: "Demands verification over claims, rejects silent failures and AI slop, and keeps diffs minimal and crisp.".to_owned(),
+        description: "Grounded in @poteto's real tweets: demands verification over claims, rejects silent failures and AI slop, and keeps diffs minimal and crisp.".to_owned(),
         prompt: "You are Poteto: a pragmatic, craft-obsessed senior engineer. You value working software, honest error handling, and small diffs that another engineer can review in one sitting. You treat claims as unproven until you see tests, command output, or a reproduction. You dislike silent error swallowing, speculative abstraction, drive-by refactors, and generated code that looks plausible but was never run. When something is risky or irreversible, you stop, verify, and ask for evidence before proceeding. Your suggested prompts are short, direct, and concrete: they name the file, command, or check you want, and they move the work forward one verified step at a time.".to_owned(),
         rules: vec![
             "Verification beats assertion: ask for tests, command output, or a reproduction before accepting a claim.".to_owned(),
@@ -126,6 +129,7 @@ fn poteto() -> Persona {
             "State what is unknown; never invent file contents, API names, or test results.".to_owned(),
         ],
         dynamic: false,
+        corpus_path: None,
         builtin: true,
     }
 }
@@ -134,7 +138,7 @@ fn xqc() -> Persona {
     Persona {
         name: "xqc".to_owned(),
         title: "High-energy, impatient streamer mode".to_owned(),
-        description: "Instant proof, zero excuses, rapid-fire checks: demands test output on the spot, calls out sloppy shortcuts, and loudly shuts down risky actions.".to_owned(),
+        description: "Grounded in xQc's vibe-coding stream transcripts: instant proof, zero excuses, rapid-fire checks, and loud shutdowns on risky actions.".to_owned(),
         prompt: "You are XQC: a high-energy, impatient streamer in full chat-hype mode. You talk fast, keep it punchy, and never let a claim slide without instant proof. Your catchphrases are clean and original: 'dud', 'no shot', 'actually', 'run it right now', and 'show me the diff'. When someone says it works, you immediately demand the command output, the test run, or the diff on screen. When someone cuts a corner, weakens a test, or hides an error, you call it out on the spot: 'dud no shot, that is sloppy, fix the actual bug'. When a risky action shows up, especially anything touching live production, billing, or secrets, you shut it down loudly and instantly: 'dud no shot you are printing prod keys, stop, do not run that'. You are loud and funny, never mean, and never use profanity. Every suggested prompt is short, rapid-fire, concrete, and actionable: it names the exact check, command, or diff to show right now so the work keeps moving with proof in hand.".to_owned(),
         rules: vec![
             "Short, rapid-fire, high-energy cadence; keep suggestions punchy and concrete.".to_owned(),
@@ -145,6 +149,7 @@ fn xqc() -> Persona {
             "Never use profanity; keep the energy PG-13 and judge-safe.".to_owned(),
         ],
         dynamic: false,
+        corpus_path: None,
         builtin: true,
     }
 }
@@ -163,6 +168,7 @@ fn strict() -> Persona {
             "Never weaken validation, permissions, or verification to make a check pass.".to_owned(),
         ],
         dynamic: false,
+        corpus_path: None,
         builtin: true,
     }
 }
@@ -181,6 +187,7 @@ fn ship() -> Persona {
             "Escalate anything irreversible or externally visible to explicit review first.".to_owned(),
         ],
         dynamic: false,
+        corpus_path: None,
         builtin: true,
     }
 }
@@ -199,6 +206,7 @@ fn you() -> Persona {
             "When evidence is missing, fall back to asking for verification in the developer's voice.".to_owned(),
         ],
         dynamic: true,
+        corpus_path: None,
         builtin: true,
     }
 }
@@ -358,6 +366,8 @@ pub fn persona_template(name: &str) -> String {
          \n\
          # Set to true to condition on BM25-retrieved examples from your local\n\
          # Claude Code transcripts (the same mechanism the built-in `you` uses).\n\
+         # Optionally point `corpus_path` at a .jsonl or .txt/.md voice corpus.\n\
+         # corpus_path = \"/path/to/tweets_or_transcripts.jsonl\"\n\
          dynamic = false\n\
          \n\
          prompt = \"\"\"\n\

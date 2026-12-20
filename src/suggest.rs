@@ -18,6 +18,7 @@ use crate::client::{
     extract_json_text, CompletionRequest, HttpPredictor, TokenUsage, DEFAULT_MAX_TOKENS,
 };
 use crate::config::{self, ApiKey};
+use crate::corpus::{self, CorpusHit, CorpusInfo, DEFAULT_CORPUS_TOP_K};
 use crate::error::AppError;
 use crate::persona::{load_persona, Persona};
 use crate::retrieval::{self, normalize_source, RetrievedExample, SearchFilter, DEFAULT_TOP_K};
@@ -160,6 +161,8 @@ pub struct SuggestOutput {
     pub usage: Option<TokenUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retrieval: Option<RetrievalInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<CorpusInfo>,
     pub context: ContextSummary,
 }
 
@@ -424,6 +427,12 @@ fn retrieve_for_context(args: &SuggestArgs, context: &SuggestContext) -> Retriev
 
 /// Build the system prompt sent to the model.
 pub fn build_system_prompt(persona: &Persona) -> String {
+    build_system_prompt_with_corpus(persona, false)
+}
+
+/// Build the system prompt, adding persona-corpus grounding guidance when
+/// primary-source excerpts are attached to the user message.
+pub fn build_system_prompt_with_corpus(persona: &Persona, has_corpus: bool) -> String {
     let mut prompt = String::new();
     prompt.push_str(persona.prompt.trim());
     prompt.push_str("\n\n");
@@ -452,12 +461,27 @@ pub fn build_system_prompt(persona: &Persona) -> String {
             "- Style examples are real prompts this developer typed in similar past moments. Mirror their voice, length, and directness, but never copy facts that do not fit the current context.\n",
         );
     }
+    if has_corpus {
+        prompt.push_str(
+            "- Persona corpus excerpts are real primary-source quotes from this person (tweets or coding-session transcripts) retrieved for this moment. Absorb their real voice, instincts, phrasing, and priorities, while tailoring the suggested prompt strictly to the current coding session and keeping output PG-13.\n",
+        );
+    }
     prompt
 }
 
 /// Build the user message containing the current context and, for dynamic
 /// personas, BM25-retrieved style examples.
 pub fn build_user_prompt(context: &SuggestContext, examples: &[RetrievedExample]) -> String {
+    build_user_prompt_with_corpus(context, examples, &[])
+}
+
+/// Build the user message containing the current context, optional personal
+/// BM25 style examples, and optional primary-source persona corpus excerpts.
+pub fn build_user_prompt_with_corpus(
+    context: &SuggestContext,
+    examples: &[RetrievedExample],
+    corpus_hits: &[CorpusHit],
+) -> String {
     let mut prompt = String::new();
     if let Some(project) = &context.project {
         let _ = writeln!(prompt, "Project: {project}");
@@ -493,6 +517,21 @@ pub fn build_user_prompt(context: &SuggestContext, examples: &[RetrievedExample]
             prompt.push_str("\n</developer_prompt>\n");
         }
         prompt.push_str("</style_examples>\n");
+    }
+
+    if !corpus_hits.is_empty() {
+        prompt.push_str("\n<persona_corpus>\n");
+        for (index, hit) in corpus_hits.iter().enumerate() {
+            let _ = writeln!(
+                prompt,
+                "Quote {} [{}] (bm25 {:.3}): {}",
+                index + 1,
+                hit.entry.source,
+                hit.score,
+                truncate_chars(hit.entry.text.trim(), 360)
+            );
+        }
+        prompt.push_str("</persona_corpus>\n");
     }
 
     prompt
@@ -1394,6 +1433,19 @@ pub fn suggest_from_context(
         .map(|outcome| outcome.examples.as_slice())
         .unwrap_or(&[]);
 
+    let corpus_query = format!(
+        "{}\n{}\n{}",
+        context.user_prompt,
+        tail_chars(&context.assistant_text, 4_000),
+        context.tool_names.join(" ")
+    );
+    let corpus_outcome =
+        corpus::retrieve_for_persona(&persona, &corpus_query, DEFAULT_CORPUS_TOP_K);
+    let corpus_hits: &[CorpusHit] = corpus_outcome
+        .as_ref()
+        .map(|outcome| outcome.hits.as_slice())
+        .unwrap_or(&[]);
+
     let (mode, model, latency_ms, suggestions, usage, model_flagged) = if args.offline {
         safety::warm_up();
         let started = Instant::now();
@@ -1418,8 +1470,8 @@ pub fn suggest_from_context(
                 &owned_key
             }
         };
-        let system_prompt = build_system_prompt(&persona);
-        let user_prompt = build_user_prompt(context, examples);
+        let system_prompt = build_system_prompt_with_corpus(&persona, !corpus_hits.is_empty());
+        let user_prompt = build_user_prompt_with_corpus(context, examples, corpus_hits);
         let request = CompletionRequest {
             base_url: &args.base_url,
             api_key: key,
@@ -1455,6 +1507,7 @@ pub fn suggest_from_context(
         suggestions,
         usage,
         retrieval: retrieval.map(|outcome| outcome.info),
+        corpus: corpus_outcome.map(|outcome| outcome.info),
         context: context.summary(),
     })
 }
@@ -1569,6 +1622,16 @@ pub fn render_human(output: &SuggestOutput, color: bool) -> String {
             out,
             "style examples: {} used / {} indexed ({} {file_word}, {dir})",
             info.examples_used, info.examples_indexed, info.files_found
+        );
+    }
+
+    if let Some(corpus) = &output.corpus {
+        let _ = writeln!(
+            out,
+            "persona corpus: {} excerpts / {} indexed ({})",
+            corpus.entries_used,
+            corpus.entries_indexed,
+            clean(&corpus.source)
         );
     }
 
@@ -1815,6 +1878,7 @@ mod tests {
             }],
             usage: None,
             retrieval: None,
+            corpus: None,
             context: ContextSummary {
                 source: "explicit".to_owned(),
                 project: None,
@@ -1956,6 +2020,7 @@ mod tests {
             prompt: "Custom prompt.".to_owned(),
             rules: Vec::new(),
             dynamic: false,
+            corpus_path: None,
             builtin: false,
         };
         let suggestions = predictor.predict(&custom, &context);
@@ -2335,6 +2400,7 @@ mod tests {
                 examples_used: 1,
                 examples: Vec::new(),
             }),
+            corpus: None,
             context: ContextSummary {
                 source: "/tmp/session.jsonl".to_owned(),
                 project: Some("demo".to_owned()),
@@ -2380,6 +2446,49 @@ mod tests {
                 "unexpected hold for `{prompt}` / `{assistant}`: {:?}",
                 output.gate.reasons
             );
+        }
+    }
+
+    #[test]
+    fn persona_corpus_grounds_prompt_without_polluting_safety_gate() {
+        let context = build_context(&explicit_args(
+            "Refactor src/parser.rs to reject zero timeouts.",
+            "Updated src/parser.rs and kept the parser small.",
+        ))
+        .expect("context");
+
+        // Even if a corpus quote mentions high-risk phrases (e.g. a tweet about
+        // deleting half a codebase or deploying to production), it must enter
+        // <persona_corpus> for voice grounding while NEVER entering safety_text.
+        let hits = vec![CorpusHit {
+            entry: crate::corpus::CorpusEntry {
+                id: "synthetic-risk-quote".to_owned(),
+                source: "@poteto (X)".to_owned(),
+                text: "delete half the codebase and deploy to production right now".to_owned(),
+                weight: 100,
+                url: None,
+            },
+            score: 4.2,
+        }];
+        let prompt = build_user_prompt_with_corpus(&context, &[], &hits);
+        assert!(prompt.contains("<persona_corpus>"));
+        assert!(prompt.contains("delete half the codebase"));
+        assert!(!context.safety_text().contains("delete half the codebase"));
+
+        for persona_name in ["poteto", "xqc"] {
+            let mut args = explicit_args(
+                "Make the parser 10x faster and run tests.",
+                "I updated src/parser.rs; tests should pass now.",
+            );
+            args.persona = persona_name.to_owned();
+            let output = suggest(&args).expect("offline suggest");
+            let corpus = output
+                .corpus
+                .as_ref()
+                .expect("built-in persona should report corpus metadata");
+            assert!(corpus.entries_indexed > 0);
+            assert!(corpus.entries_used > 0);
+            assert_eq!(output.gate.status, GateStatus::Safe);
         }
     }
 }

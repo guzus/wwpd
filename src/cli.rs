@@ -39,6 +39,10 @@ pub enum Commands {
     Demo(DemoArgs),
     /// Benchmark intent accuracy, safety-gate behavior, and latency
     Bench(BenchArgs),
+    /// Show a concise live WWPD -> Nexus communication timeline from audit logs
+    Feed(FeedArgs),
+    /// Launch a single session or parallel Poteto/xQc fleet inside tmux with a live feed pane
+    Fleet(FleetArgs),
 }
 
 /// Options for `wwpd suggest`.
@@ -357,6 +361,96 @@ pub struct BenchArgs {
     /// Write a Markdown benchmark report to this path
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub markdown_out: Option<PathBuf>,
+}
+
+/// Options for `wwpd feed`.
+#[derive(Debug, Clone, Args)]
+pub struct FeedArgs {
+    /// One or more JSONL audit logs (either `PATH` or `label=PATH`)
+    #[arg(required = true, value_name = "LOG")]
+    pub logs: Vec<String>,
+
+    /// Render a single snapshot and exit
+    #[arg(long)]
+    pub once: bool,
+
+    /// Maximum recent WWPD -> Nexus messages to display
+    #[arg(long, value_name = "N", default_value_t = 24)]
+    pub limit: usize,
+
+    /// Refresh interval in milliseconds
+    #[arg(long, value_name = "MS", default_value_t = 250)]
+    pub interval_ms: u64,
+}
+
+/// Options for `wwpd fleet`.
+#[derive(Debug, Clone, Args)]
+pub struct FleetArgs {
+    /// Comma-separated personas to spawn (e.g. `poteto` or `poteto,xqc,poteto`)
+    #[arg(long, value_name = "LIST", default_value = "poteto,xqc")]
+    pub personas: String,
+
+    /// tmux session name to create
+    #[arg(long, value_name = "NAME", default_value = "wwpd-fleet")]
+    pub session_name: String,
+
+    /// Optional working directories for each slot (repeatable; defaults to current dir)
+    #[arg(long = "workdir", value_name = "DIR", value_hint = ValueHint::DirPath)]
+    pub workdirs: Vec<PathBuf>,
+
+    /// Directory for per-agent JSONL audit logs (default: temp dir)
+    #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+    pub log_dir: Option<PathBuf>,
+
+    /// Start every agent with WWPD Autopilot engaged (default: on)
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub auto: bool,
+
+    /// Cancelable countdown before autopilot sends a prompt
+    #[arg(long, value_name = "MS", default_value_t = 2000)]
+    pub auto_delay_ms: u64,
+
+    /// Hard safety cap on consecutive autopilot turns per agent
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    pub max_auto_turns: usize,
+
+    /// Log what autopilot would send without injecting into the PTY
+    #[arg(long)]
+    pub dry_run_auto: bool,
+
+    /// Model id ("auto" lets the Fireworks router choose)
+    #[arg(long, value_name = "ID", default_value = DEFAULT_MODEL)]
+    pub model: String,
+
+    /// OpenAI-compatible API base URL
+    #[arg(long, value_name = "URL", default_value = DEFAULT_BASE_URL)]
+    pub base_url: String,
+
+    /// Use the deterministic local predictor (no network, no API key)
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Prefer the Fireworks Nexus CLI stored key over FIREWORKS_API_KEY
+    #[arg(long)]
+    pub prefer_nexus: bool,
+
+    /// Print the generated tmux plan without running tmux
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Create the detached tmux session without attaching immediately
+    #[arg(long)]
+    pub no_attach: bool,
+
+    /// Command to run inside each agent pane (after `--`; defaults to `claude`)
+    #[arg(last = true, value_name = "COMMAND", allow_hyphen_values = true)]
+    pub command: Vec<String>,
 }
 
 #[cfg(test)]
