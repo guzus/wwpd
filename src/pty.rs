@@ -53,6 +53,11 @@ pub fn spawn_in_pty(command: &[String], size: PtySize) -> Result<SpawnedPty, App
     if command.len() > 1 {
         builder.args(&command[1..]);
     }
+    // `CommandBuilder` defaults the child's cwd to `$HOME`; keep the caller's
+    // working directory so `wwpd run -- claude` spawns in the current project.
+    if let Ok(cwd) = std::env::current_dir() {
+        builder.cwd(cwd);
+    }
     let child = slave.spawn_command(builder).map_err(|err| {
         AppError::io(
             "could not spawn command in PTY",
@@ -287,6 +292,35 @@ mod tests {
     #[test]
     fn pty_backend_is_linked() {
         assert!(backend_available());
+    }
+
+    #[test]
+    fn spawn_in_pty_preserves_current_working_directory() {
+        let expected = std::env::current_dir()
+            .expect("current dir")
+            .canonicalize()
+            .expect("canonical cwd");
+        let mut spawned = spawn_in_pty(
+            &["/bin/pwd".to_owned()],
+            PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        )
+        .expect("spawn /bin/pwd");
+        let mut raw = Vec::new();
+        spawned
+            .reader
+            .read_to_end(&mut raw)
+            .expect("read pwd output");
+        let _ = spawned.child.wait();
+        let output = strip_ansi(&String::from_utf8_lossy(&raw));
+        let actual = std::path::Path::new(output.trim())
+            .canonicalize()
+            .expect("canonical actual cwd");
+        assert_eq!(actual, expected);
     }
 
     #[test]

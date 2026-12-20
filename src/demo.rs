@@ -284,7 +284,12 @@ enum CountdownOutcome {
     Canceled,
 }
 
-fn run_countdown(delay_ms: u64) -> CountdownOutcome {
+fn run_countdown(delay_ms: u64) -> Result<CountdownOutcome, AppError> {
+    // Raw mode is scoped strictly to the countdown wait so the terminal's
+    // normal output processing (ONLCR) is restored before any `println!`
+    // output for the next turn, preventing staircase indentation.
+    let _raw_guard = RawModeGuard::enable()
+        .map_err(|source| AppError::io("could not enable terminal raw mode", source))?;
     let total = Duration::from_millis(delay_ms);
     let started = Instant::now();
     let mut stdout = std::io::stdout();
@@ -293,9 +298,11 @@ fn run_countdown(delay_ms: u64) -> CountdownOutcome {
         if elapsed >= total {
             let _ = write!(stdout, "\r\x1b[K");
             let _ = stdout.flush();
-            return CountdownOutcome::AutoSent;
+            return Ok(CountdownOutcome::AutoSent);
         }
         let remaining = total - elapsed;
+        // `\r` only while raw mode is active — never `\n`, which would not
+        // return the carriage in raw mode and would staircase the line.
         let _ = write!(
             stdout,
             "\r  auto-send in {:.1}s — any key cancels · Enter sends now   ",
@@ -308,10 +315,10 @@ fn run_countdown(delay_ms: u64) -> CountdownOutcome {
                 Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                     let _ = write!(stdout, "\r\x1b[K");
                     let _ = stdout.flush();
-                    return match key.code {
+                    return Ok(match key.code {
                         KeyCode::Enter => CountdownOutcome::AutoSent,
                         _ => CountdownOutcome::Canceled,
-                    };
+                    });
                 }
                 Ok(_) => {}
                 Err(_) => {}
@@ -322,7 +329,9 @@ fn run_countdown(delay_ms: u64) -> CountdownOutcome {
     }
 }
 
-fn wait_manual_choice(count: usize) -> Option<usize> {
+fn wait_manual_choice(count: usize) -> Result<Option<usize>, AppError> {
+    let _raw_guard = RawModeGuard::enable()
+        .map_err(|source| AppError::io("could not enable terminal raw mode", source))?;
     let mut stdout = std::io::stdout();
     let _ = write!(
         stdout,
@@ -340,12 +349,12 @@ fn wait_manual_choice(count: usize) -> Option<usize> {
                     KeyCode::Esc | KeyCode::Char('q') => None,
                     _ => continue,
                 };
-                let _ = writeln!(stdout);
+                let _ = write!(stdout, "\r\n");
                 let _ = stdout.flush();
-                return choice.map(|index| index.min(count.saturating_sub(1)));
+                return Ok(choice.map(|index| index.min(count.saturating_sub(1))));
             }
             Ok(_) => {}
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
 }
@@ -368,14 +377,6 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
     let stdin_is_tty = std::io::stdin().is_terminal();
     let color = stdout_is_tty && std::env::var_os("NO_COLOR").is_none();
     let animate = stdin_is_tty && stdout_is_tty && !args.json;
-    let _raw_guard = if animate {
-        Some(
-            RawModeGuard::enable()
-                .map_err(|source| AppError::io("could not enable terminal raw mode", source))?,
-        )
-    } else {
-        None
-    };
 
     let (engine, offline_effective) = build_engine(args, &args.persona, false)?;
     let fell_back_to_offline = offline_effective && !args.offline && !args.live;
@@ -512,7 +513,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
             }
         } else if auto_enabled && autopilot_enabled {
             let outcome = if animate {
-                run_countdown(args.delay_ms)
+                run_countdown(args.delay_ms)?
             } else {
                 CountdownOutcome::AutoSent
             };
@@ -545,7 +546,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         } else {
             // Manual review mode.
             if animate {
-                match wait_manual_choice(output.suggestions.len()) {
+                match wait_manual_choice(output.suggestions.len())? {
                     Some(choice) => {
                         let top = output
                             .suggestions
