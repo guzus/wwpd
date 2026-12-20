@@ -20,6 +20,10 @@ wwpd demo
 # 2. Run Claude Code hands-free with autopilot
 wwpd run --auto --persona poteto -- claude
 
+# 2b. Same thing, but in high-energy streamer mode
+wwpd run --auto --persona xqc -- claude
+wwpd demo --persona xqc
+
 # 3. Or attach read-only to the latest session
 wwpd watch
 
@@ -59,7 +63,7 @@ flowchart LR
 ```
 
 - **Turn Detector** — parses Claude Code JSONL entries into user-prompt / assistant-reply / tool-call turns, with a PTY idle fallback when no transcript exists yet.
-- **Persona + BM25 Retriever** — applies a persona (`poteto`, `strict`, `ship`, or custom TOML) and, for `you` / dynamic personas, a pure-Rust BM25 index over past prompts strictly earlier than the current turn.
+- **Persona + BM25 Retriever** — applies a persona (`poteto`, `xqc`, `strict`, `ship`, or custom TOML) and, for `you` / dynamic personas, a pure-Rust BM25 index over past prompts strictly earlier than the current turn.
 - **Fireworks Nexus Ultra-fast (`auto`)** — one reusable HTTP keep-alive client calls the OpenAI-compatible endpoint (`max_tokens >= 2048` for the router), tolerates `reasoning_content`, strips JSON fences, and measures wall-clock latency.
 - **Fail-Closed Deterministic Safety Gate** — regex rules over six hazard classes inspect the context and all candidates; any deterministic hit forces `[HOLD]` even if the model says everything is safe.
 - **Autopilot** — `[SAFE]` starts a cancelable countdown before injecting the top prompt; `[HOLD]` disengages autopilot immediately and injects nothing.
@@ -106,6 +110,7 @@ Every prediction inspects the user prompt, assistant reply, recent tool calls, *
 | Name | Focus |
 | --- | --- |
 | `poteto` | Pragmatic, craft-obsessed senior engineer: verification over claims, minimal crisp diffs, no silent failures or AI slop. |
+| `xqc` | High-energy, impatient streamer mode: instant proof, zero excuses, rapid-fire checks ("dud", "no shot", "run it right now", "show me the diff"), loudly shuts down risky prod/billing/secret actions. PG-13, zero profanity. |
 | `strict` | Security and invariants-first reviewer: failure modes, auth/money/data boundaries, edge cases, regression tests. |
 | `ship` | High-velocity builder: smallest reversible verified slice, cut scope creep, check live state. |
 | `you` | Zero-training personal style: BM25 few-shot retrieval from your local transcripts (strictly past turns only). |

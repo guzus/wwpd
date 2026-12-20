@@ -383,7 +383,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
 
     let mut compare_engines: Vec<(&'static str, PredictionEngine)> = Vec::new();
     if args.compare_personas {
-        for name in ["poteto", "strict", "ship"] {
+        for name in ["poteto", "xqc", "strict", "ship"] {
             let (engine, _) = build_engine(args, name, offline_effective)?;
             compare_engines.push((name, engine));
         }
@@ -797,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn compare_personas_produces_three_conditioned_outputs() {
+    fn compare_personas_produces_conditioned_outputs() {
         let dir = TempDir::new("demo-compare");
         let mut args = offline_demo_args();
         args.compare_personas = true;
@@ -805,14 +805,19 @@ mod tests {
         let turns = demo_turns();
         let context = demo_context(&turns[0], 0);
         let mut texts = Vec::new();
-        for name in ["poteto", "strict", "ship"] {
+        for name in ["poteto", "xqc", "strict", "ship"] {
             let (engine, _) = build_engine(&args, name, true).expect("engine");
             let output = engine.predict(&context).expect("predict");
             assert_eq!(output.persona, name);
             assert_eq!(output.gate.status, GateStatus::Safe);
             texts.push(output.suggestions[0].text.clone());
         }
-        assert_eq!(texts.len(), 3);
+        assert_eq!(texts.len(), 4);
         assert_ne!(texts[0], texts[1]);
+        assert!(
+            texts[1].to_ascii_lowercase().contains("dud")
+                || texts[1].to_ascii_lowercase().contains("no shot")
+                || texts[1].to_ascii_lowercase().contains("right now")
+        );
     }
 }

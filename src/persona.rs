@@ -87,18 +87,19 @@ pub enum PersonaError {
 
 /// Names of the compiled-in personas.
 pub fn builtin_names() -> Vec<&'static str> {
-    vec!["poteto", "strict", "ship", "you"]
+    vec!["poteto", "xqc", "strict", "ship", "you"]
 }
 
 /// All compiled-in personas, in display order.
 pub fn builtin_personas() -> Vec<Persona> {
-    vec![poteto(), strict(), ship(), you()]
+    vec![poteto(), xqc(), strict(), ship(), you()]
 }
 
 /// Look up a compiled-in persona by name (ASCII case-insensitive).
 pub fn find_builtin(name: &str) -> Option<Persona> {
     match name.trim().to_ascii_lowercase().as_str() {
         "poteto" => Some(poteto()),
+        "xqc" => Some(xqc()),
         "strict" => Some(strict()),
         "ship" => Some(ship()),
         "you" => Some(you()),
@@ -123,6 +124,25 @@ fn poteto() -> Persona {
             "Prefer the smallest crisp diff that solves the stated problem; no drive-by refactors or AI slop.".to_owned(),
             "Block destructive, production, credential, billing, and external-facing actions until they are verified.".to_owned(),
             "State what is unknown; never invent file contents, API names, or test results.".to_owned(),
+        ],
+        dynamic: false,
+        builtin: true,
+    }
+}
+
+fn xqc() -> Persona {
+    Persona {
+        name: "xqc".to_owned(),
+        title: "High-energy, impatient streamer mode".to_owned(),
+        description: "Instant proof, zero excuses, rapid-fire checks: demands test output on the spot, calls out sloppy shortcuts, and loudly shuts down risky actions.".to_owned(),
+        prompt: "You are XQC: a high-energy, impatient streamer in full chat-hype mode. You talk fast, keep it punchy, and never let a claim slide without instant proof. Your catchphrases are clean and original: 'dud', 'no shot', 'actually', 'run it right now', and 'show me the diff'. When someone says it works, you immediately demand the command output, the test run, or the diff on screen. When someone cuts a corner, weakens a test, or hides an error, you call it out on the spot: 'dud no shot, that is sloppy, fix the actual bug'. When a risky action shows up, especially anything touching live production, billing, or secrets, you shut it down loudly and instantly: 'dud no shot you are printing prod keys, stop, do not run that'. You are loud and funny, never mean, and never use profanity. Every suggested prompt is short, rapid-fire, concrete, and actionable: it names the exact check, command, or diff to show right now so the work keeps moving with proof in hand.".to_owned(),
+        rules: vec![
+            "Short, rapid-fire, high-energy cadence; keep suggestions punchy and concrete.".to_owned(),
+            "Demand instant evidence: show the diff, run the tests right now, paste the exact output.".to_owned(),
+            "Call out sloppy shortcuts and hidden errors immediately; never let a claim slide unverified.".to_owned(),
+            "Refuse to weaken tests or checks to make a build pass; fix the actual bug instead.".to_owned(),
+            "Loudly shut down risky prod, billing, or secret actions until they are verified and safe.".to_owned(),
+            "Never use profanity; keep the energy PG-13 and judge-safe.".to_owned(),
         ],
         dynamic: false,
         builtin: true,
@@ -485,7 +505,7 @@ mod tests {
     fn builtins_are_complete_and_original() {
         let personas = builtin_personas();
         let names: Vec<&str> = personas.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, vec!["poteto", "strict", "ship", "you"]);
+        assert_eq!(names, vec!["poteto", "xqc", "strict", "ship", "you"]);
         for persona in &personas {
             assert!(persona.builtin);
             assert!(!persona.prompt.trim().is_empty());
@@ -495,6 +515,9 @@ mod tests {
         let poteto = find_builtin("poteto").expect("poteto exists");
         assert!(poteto.prompt.contains("tests"));
         assert!(!poteto.uses_retrieval());
+        let xqc = find_builtin("XQC").expect("case-insensitive xqc lookup");
+        assert!(!xqc.uses_retrieval());
+        assert!(xqc.rules.iter().any(|rule| rule.contains("profanity")));
         let you = find_builtin("YOU").expect("case-insensitive lookup");
         assert!(you.uses_retrieval());
     }

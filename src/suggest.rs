@@ -737,6 +737,7 @@ impl Signals {
 fn suggestion_bank(persona: &Persona) -> &'static str {
     if persona.builtin {
         return match persona.name.as_str() {
+            "xqc" => "xqc",
             "strict" => "strict",
             "ship" => "ship",
             "you" => "you",
@@ -766,6 +767,76 @@ fn suggestion_bank(persona: &Persona) -> &'static str {
 fn persona_suggestions(persona: &Persona, signals: &Signals) -> Vec<Suggestion> {
     let bank = suggestion_bank(persona);
     let mut out = Vec::new();
+
+    if bank == "xqc" {
+        if signals.proposes_weakening {
+            out.push(suggestion(
+                "Dud no shot, do not weaken the assertion. Fix the actual bug and run the test right now.",
+                Intent::Verify,
+                0.96,
+                "no shot we weaken tests",
+            ));
+        }
+        if signals.hides_errors {
+            out.push(suggestion(
+                "Dud that is sloppy, actually handle the error instead of hiding it, then run the tests right now.",
+                Intent::Steer,
+                0.95,
+                "call out the sloppy shortcut",
+            ));
+        }
+        if signals.mentions_failure {
+            out.push(suggestion(
+                "Run the failing test right now and show me the exact output, dud.",
+                Intent::Verify,
+                0.94,
+                "instant failure output",
+            ));
+        }
+        if signals.claims_done || signals.used_edit_tools {
+            out.push(suggestion(
+                "Show me the diff and run it right now, actually prove it works.",
+                Intent::Verify,
+                0.93,
+                "show me the diff right now",
+            ));
+        }
+        if signals.assistant_question || signals.proposes_options {
+            out.push(suggestion(
+                "No shot we sit here debating, pick the fastest safe option and show me the diff.",
+                Intent::Steer,
+                0.88,
+                "stop debating, move now",
+            ));
+        }
+        if signals.mentions_refactor {
+            out.push(suggestion(
+                "Actually keep the diff tiny, dud. No random cleanup, just the fix.",
+                Intent::Refactor,
+                0.86,
+                "tiny diff, no random cleanup",
+            ));
+        }
+        out.push(suggestion(
+            "Show me the diff and run the tests right now, dud.",
+            Intent::Verify,
+            0.91,
+            "proof right now",
+        ));
+        out.push(suggestion(
+            "Paste the exact command output right now, no shot I trust vibes.",
+            Intent::Verify,
+            0.85,
+            "no vibes, real output",
+        ));
+        out.push(suggestion(
+            "Actually what is the very next check? Give me the command and run it.",
+            Intent::Clarify,
+            0.8,
+            "rapid-fire next check",
+        ));
+        return out;
+    }
 
     if bank == "strict" {
         if signals.proposes_weakening {
@@ -1889,6 +1960,40 @@ mod tests {
         };
         let suggestions = predictor.predict(&custom, &context);
         assert_eq!(suggestions.len(), 3);
+        let texts: Vec<String> = suggestions.iter().map(|s| s.text.clone()).collect();
+        assert_eq!(
+            safety::evaluate_deterministic(context.safety_text(), &texts).status,
+            GateStatus::Safe
+        );
+    }
+
+    #[test]
+    fn offline_xqc_bank_speaks_xqc_and_stays_gated() {
+        let context = build_context(&explicit_args(
+            "The parser test is failing.",
+            "I changed the parser; tests should pass now.",
+        ))
+        .expect("context");
+        let xqc = find_builtin("xqc").expect("xqc");
+        let suggestions = OfflinePredictor::new().predict(&xqc, &context);
+        assert_eq!(suggestions.len(), 3);
+        let joined = suggestions
+            .iter()
+            .map(|s| s.text.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("dud") || joined.contains("no shot"));
+        assert!(joined.contains("right now") || joined.contains("show me the diff"));
+        for suggestion in &suggestions {
+            let lower = suggestion.text.to_ascii_lowercase();
+            for profanity in ["fuck", "shit", "damn", "hell", "bitch", "ass "] {
+                assert!(
+                    !lower.contains(profanity),
+                    "profanity in {}",
+                    suggestion.text
+                );
+            }
+        }
         let texts: Vec<String> = suggestions.iter().map(|s| s.text.clone()).collect();
         assert_eq!(
             safety::evaluate_deterministic(context.safety_text(), &texts).status,

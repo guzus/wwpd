@@ -273,7 +273,7 @@ pub struct DemoArgs {
     #[arg(long, value_name = "MS", default_value_t = 1800)]
     pub delay_ms: u64,
 
-    /// Show poteto vs strict vs ship side by side on every turn
+    /// Show poteto vs xqc vs strict vs ship side by side on every turn
     #[arg(long)]
     pub compare_personas: bool,
 

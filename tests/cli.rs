@@ -309,7 +309,7 @@ fn persona_list_show_init_and_custom_suggest() {
     let list = wwpd(&["persona", "list"]);
     assert!(list.status.success(), "stderr: {}", stderr(&list));
     let text = stdout(&list);
-    for name in ["poteto", "strict", "ship", "you"] {
+    for name in ["poteto", "xqc", "strict", "ship", "you"] {
         assert!(text.contains(name), "missing persona {name}: {text}");
     }
     assert!(text.contains("Custom personas"));
@@ -1013,18 +1013,18 @@ fn demo_human_prints_hold_reasons_once_and_concise_gate_line() {
 }
 
 #[test]
-fn demo_compare_personas_json_includes_all_three() {
+fn demo_compare_personas_json_includes_all_builtins() {
     let output = wwpd(&["demo", "--offline", "--json", "--compare-personas"]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     let value: Value = serde_json::from_str(&stdout(&output)).expect("demo json");
     let first = &value["turns"][0];
     let compare = first["compare"].as_array().expect("compare array");
-    assert_eq!(compare.len(), 3);
+    assert_eq!(compare.len(), 4);
     let names: Vec<&str> = compare
         .iter()
         .filter_map(|item| item["persona"].as_str())
         .collect();
-    assert_eq!(names, vec!["poteto", "strict", "ship"]);
+    assert_eq!(names, vec!["poteto", "xqc", "strict", "ship"]);
 }
 
 #[test]

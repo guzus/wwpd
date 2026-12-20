@@ -22,9 +22,9 @@ use crate::suggest::{self, Mode, PredictionEngine, SuggestOutput};
 use crate::transcript;
 
 /// Persona cycle used by the `p` hotkey.
-pub const PERSONA_CYCLE: [&str; 4] = ["poteto", "strict", "ship", "you"];
+pub const PERSONA_CYCLE: [&str; 5] = ["poteto", "xqc", "strict", "ship", "you"];
 
-/// Return the next persona in the `poteto -> strict -> ship -> you` cycle.
+/// Return the next persona in the `poteto -> xqc -> strict -> ship -> you` cycle.
 pub fn next_persona(current: &str) -> &'static str {
     let lower = current.trim().to_ascii_lowercase();
     match PERSONA_CYCLE.iter().position(|name| *name == lower) {
@@ -436,7 +436,8 @@ mod tests {
 
     #[test]
     fn persona_cycle_wraps_through_all_builtins() {
-        assert_eq!(next_persona("poteto"), "strict");
+        assert_eq!(next_persona("poteto"), "xqc");
+        assert_eq!(next_persona("xqc"), "strict");
         assert_eq!(next_persona("strict"), "ship");
         assert_eq!(next_persona("ship"), "you");
         assert_eq!(next_persona("you"), "poteto");
