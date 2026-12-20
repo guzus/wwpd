@@ -1,0 +1,772 @@
+//! Runtime configuration and API-key resolution.
+//!
+//! Keys are held in an [`ApiKey`] wrapper that deliberately has no `Display`
+//! or `Serialize` implementation and a redacting `Debug` implementation.
+//! Nothing in this module prints, logs, or serializes key material.
+
+use std::collections::HashSet;
+use std::env;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use thiserror::Error;
+
+/// Minimum Node.js major version accepted for the Nexus key exporter.
+const MIN_NODE_MAJOR: u32 = 22;
+
+/// Path of the Fireworks Nexus stored-key exporter, relative to `$HOME`.
+const NEXUS_EXPORT_REL: &str = ".nexus/cli/packages/setup-cli/bin/nexus-key-export.mjs";
+
+/// Maximum time to wait for the Nexus key exporter.
+const NEXUS_EXPORT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Maximum accepted API-key length. Real keys are far shorter.
+const MAX_KEY_LEN: usize = 8 * 1024;
+
+/// Errors produced while resolving credentials.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// No key was found in the environment or the Fireworks Nexus store.
+    #[error("no API key found for {base_url}. {hint}")]
+    MissingApiKey { base_url: String, hint: String },
+
+    /// A key was found but is malformed. The key value is never included.
+    #[error("API key from {origin} is invalid: {reason}")]
+    InvalidApiKey {
+        origin: &'static str,
+        reason: &'static str,
+    },
+}
+
+/// Where an API key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    WwpdEnv,
+    FireworksEnv,
+    OpenAiEnv,
+    NexusStored,
+}
+
+impl KeySource {
+    /// Human-readable source label (never contains key material).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WwpdEnv => "WWPD_API_KEY",
+            Self::FireworksEnv => "FIREWORKS_API_KEY",
+            Self::OpenAiEnv => "OPENAI_API_KEY",
+            Self::NexusStored => "Fireworks Nexus stored key",
+        }
+    }
+}
+
+/// A validated API key with redacted formatting.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey {
+    value: String,
+    source: KeySource,
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("value", &"[REDACTED]")
+            .field("source", &self.source.label())
+            .finish()
+    }
+}
+
+impl ApiKey {
+    /// Validate and wrap key material.
+    pub fn new(raw: impl AsRef<str>, source: KeySource) -> Result<Self, ConfigError> {
+        let source_label = source.label();
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::InvalidApiKey {
+                origin: source_label,
+                reason: "it is empty",
+            });
+        }
+        if trimmed.len() > MAX_KEY_LEN {
+            return Err(ConfigError::InvalidApiKey {
+                origin: source_label,
+                reason: "it is unexpectedly long",
+            });
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ConfigError::InvalidApiKey {
+                origin: source_label,
+                reason: "it contains whitespace or control characters",
+            });
+        }
+        Ok(Self {
+            value: trimmed.to_owned(),
+            source,
+        })
+    }
+
+    /// Expose the secret for the single purpose of building an auth header.
+    pub fn expose_secret(&self) -> &str {
+        &self.value
+    }
+
+    /// Where this key was found.
+    pub fn source(&self) -> KeySource {
+        self.source
+    }
+
+    /// Redacted source label suitable for diagnostics.
+    pub fn source_label(&self) -> &'static str {
+        self.source.label()
+    }
+}
+
+/// Returns true when `base_url` targets `fireworks.ai` or one of its subdomains.
+///
+/// The check parses the authority manually so userinfo tricks such as
+/// `https://api.fireworks.ai@evil.example` are not treated as Fireworks.
+pub fn is_fireworks_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let without_scheme = match trimmed.split_once("://") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('\\')
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "fireworks.ai" || host.ends_with(".fireworks.ai")
+}
+
+/// Resolve an API key using the process environment and, for Fireworks base
+/// URLs only, the Fireworks Nexus stored-key exporter.
+///
+/// Order:
+/// 1. `WWPD_API_KEY`
+/// 2. `FIREWORKS_API_KEY`
+/// 3. `OPENAI_API_KEY` (only for non-Fireworks base URLs)
+/// 4. Nexus stored key (only for Fireworks base URLs)
+pub fn resolve_api_key(base_url: &str) -> Result<ApiKey, ConfigError> {
+    resolve_api_key_with(base_url, |name| env::var(name).ok(), discover_nexus_key)
+}
+
+/// Testable core of [`resolve_api_key`] with injected environment and
+/// Nexus-discovery implementations.
+pub fn resolve_api_key_with<F, N>(
+    base_url: &str,
+    get_env: F,
+    discover_nexus: N,
+) -> Result<ApiKey, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+    N: FnOnce() -> Option<ApiKey>,
+{
+    let fireworks = is_fireworks_base_url(base_url);
+
+    if let Some(key) = env_key("WWPD_API_KEY", KeySource::WwpdEnv, &get_env)? {
+        return Ok(key);
+    }
+    if let Some(key) = env_key("FIREWORKS_API_KEY", KeySource::FireworksEnv, &get_env)? {
+        return Ok(key);
+    }
+    if !fireworks {
+        if let Some(key) = env_key("OPENAI_API_KEY", KeySource::OpenAiEnv, &get_env)? {
+            return Ok(key);
+        }
+    }
+    if fireworks {
+        if let Some(key) = discover_nexus() {
+            return Ok(key);
+        }
+    }
+
+    Err(ConfigError::MissingApiKey {
+        base_url: base_url.trim().to_owned(),
+        hint: missing_key_hint(fireworks).to_owned(),
+    })
+}
+
+fn missing_key_hint(fireworks: bool) -> &'static str {
+    if fireworks {
+        "Set WWPD_API_KEY or FIREWORKS_API_KEY, store a key with the Fireworks Nexus CLI, or run with --offline."
+    } else {
+        "Set WWPD_API_KEY or OPENAI_API_KEY, or run with --offline."
+    }
+}
+
+fn env_key<F>(name: &str, source: KeySource, get_env: &F) -> Result<Option<ApiKey>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match get_env(name) {
+        Some(raw) if !raw.trim().is_empty() => ApiKey::new(raw, source).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Try to export a stored Fireworks key through the Fireworks Nexus CLI.
+///
+/// Returns `None` on any failure: missing script, missing Node.js >= 22,
+/// non-zero exit, timeout, or unparseable output. Diagnostic output from the
+/// exporter is never surfaced because it could contain sensitive data.
+pub fn discover_nexus_key() -> Option<ApiKey> {
+    let home = dirs::home_dir()?;
+    let node = find_node_binary()?;
+    discover_nexus_key_with(&home, &node)
+}
+
+/// Testable core of [`discover_nexus_key`] with an explicit home directory and
+/// Node.js binary.
+fn discover_nexus_key_with(home: &Path, node: &Path) -> Option<ApiKey> {
+    let script = home.join(NEXUS_EXPORT_REL);
+    if !script.is_file() {
+        return None;
+    }
+    let output = run_with_timeout(
+        Command::new(node)
+            .arg(&script)
+            .args(["key", "export", "--stored-only"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        NEXUS_EXPORT_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let raw = parse_nexus_key_output(&stdout)?;
+    ApiKey::new(raw, KeySource::NexusStored).ok()
+}
+
+/// Find a Node.js >= 22 binary in `PATH`, `~/.nvm/versions/node`, or the
+/// usual Homebrew locations.
+pub fn find_node_binary() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                candidates.push(dir.join("node"));
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.extend(nvm_node_candidates(
+            &home.join(".nvm").join("versions").join("node"),
+        ));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
+    candidates.push(PathBuf::from("/usr/local/bin/node"));
+
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        let key = candidate.to_string_lossy().into_owned();
+        if !seen.insert(key) || !candidate.is_file() {
+            continue;
+        }
+        let major = node_major_version(&candidate);
+        if major.is_some_and(|major| major >= MIN_NODE_MAJOR) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Node installations under `~/.nvm/versions/node`, newest version first.
+fn nvm_node_candidates(nvm_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(nvm_root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some(version) = parse_semver_triplet(&name) else {
+            continue;
+        };
+        let binary = entry.path().join("bin").join("node");
+        if binary.is_file() {
+            versions.push((version, binary));
+        }
+    }
+    versions.sort_by_key(|(version, _)| std::cmp::Reverse(*version));
+    versions.into_iter().map(|(_, path)| path).collect()
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn node_major_version(node: &Path) -> Option<u32> {
+    let output = run_with_timeout(
+        Command::new(node)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        Duration::from_secs(3),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    parse_node_major(&stdout)
+}
+
+/// Parse the major version from output like `v24.22.1`.
+pub fn parse_node_major(version_output: &str) -> Option<u32> {
+    let trimmed = version_output.trim();
+    let without_v = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    without_v.split('.').next()?.parse::<u32>().ok()
+}
+
+/// Run a configured command, killing it if it exceeds `timeout`.
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Extract a key from the Fireworks Nexus exporter's stdout.
+///
+/// Accepts a bare key, a JSON object/array containing a key-like field, a
+/// `NAME=value` line, or an `export NAME=value` line.
+pub fn parse_nexus_key_output(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return find_key_in_json(&value, 0);
+    }
+
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() == 1 {
+        return parse_key_value_line(lines[0]).or_else(|| clean_key_token(lines[0]));
+    }
+
+    for line in lines {
+        if let Some(value) = parse_key_value_line(line) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn parse_key_value_line(line: &str) -> Option<String> {
+    let without_export = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+    let (name, value) = without_export.split_once('=')?;
+    if is_key_field_name(name.trim()) {
+        clean_key_token(value)
+    } else {
+        None
+    }
+}
+
+fn find_key_in_json(value: &Value, depth: u8) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match value {
+        Value::String(text) => clean_key_token(text),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_key_in_json(item, depth + 1)),
+        Value::Object(map) => {
+            for name in [
+                "api_key",
+                "apiKey",
+                "fireworks_api_key",
+                "FIREWORKS_API_KEY",
+                "key",
+                "token",
+                "secret",
+                "value",
+            ] {
+                if let Some(Value::String(text)) = map.get(name) {
+                    if let Some(cleaned) = clean_key_token(text) {
+                        return Some(cleaned);
+                    }
+                }
+            }
+            for container in ["data", "result", "credentials", "keys", "key"] {
+                if let Some(nested) = map.get(container) {
+                    if let Some(found) = find_key_in_json(nested, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_key_field_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "api_key" | "apikey" | "fireworks_api_key" | "key" | "token" | "secret" | "value"
+    )
+}
+
+fn clean_key_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn resolve_with_env(
+        base_url: &str,
+        pairs: &[(&str, &str)],
+        nexus: Option<&str>,
+    ) -> Result<ApiKey, ConfigError> {
+        let map = env_map(pairs);
+        resolve_api_key_with(
+            base_url,
+            |name| map.get(name).cloned(),
+            || nexus.and_then(|raw| ApiKey::new(raw, KeySource::NexusStored).ok()),
+        )
+    }
+
+    #[test]
+    fn recognizes_fireworks_hosts_only() {
+        assert!(is_fireworks_base_url(
+            "https://api.fireworks.ai/inference/v1"
+        ));
+        assert!(is_fireworks_base_url("https://fireworks.ai/v1"));
+        assert!(is_fireworks_base_url("HTTPS://API.FIREWORKS.AI:443/v1"));
+        assert!(is_fireworks_base_url("api.fireworks.ai/inference/v1"));
+        assert!(is_fireworks_base_url("https://api.fireworks.ai./v1"));
+
+        assert!(!is_fireworks_base_url("https://api.openai.com/v1"));
+        assert!(!is_fireworks_base_url("http://localhost:11434/v1"));
+        assert!(!is_fireworks_base_url("https://evilfireworks.ai/v1"));
+        assert!(!is_fireworks_base_url(
+            "https://fireworks.ai.evil.example/v1"
+        ));
+        assert!(!is_fireworks_base_url(
+            "https://api.fireworks.ai@evil.example/v1"
+        ));
+        assert!(!is_fireworks_base_url(
+            "https://evil.example\\@api.fireworks.ai/v1"
+        ));
+        assert!(!is_fireworks_base_url(
+            "https://api.fireworks.ai evil.example/v1"
+        ));
+        assert!(!is_fireworks_base_url(""));
+    }
+
+    #[test]
+    fn env_priority_prefers_wwpd_then_fireworks() {
+        let key = resolve_with_env(
+            "https://api.fireworks.ai/inference/v1",
+            &[
+                ("WWPD_API_KEY", "wwpd-key"),
+                ("FIREWORKS_API_KEY", "fw-key"),
+                ("OPENAI_API_KEY", "oa-key"),
+            ],
+            Some("nexus-key"),
+        )
+        .expect("key resolves");
+        assert_eq!(key.source(), KeySource::WwpdEnv);
+        assert_eq!(key.expose_secret(), "wwpd-key");
+
+        let key = resolve_with_env(
+            "https://api.fireworks.ai/inference/v1",
+            &[
+                ("FIREWORKS_API_KEY", "fw-key"),
+                ("OPENAI_API_KEY", "oa-key"),
+            ],
+            Some("nexus-key"),
+        )
+        .expect("key resolves");
+        assert_eq!(key.source(), KeySource::FireworksEnv);
+        assert_eq!(key.expose_secret(), "fw-key");
+    }
+
+    #[test]
+    fn openai_key_is_used_only_for_non_fireworks_base_urls() {
+        let key = resolve_with_env(
+            "http://localhost:11434/v1",
+            &[("OPENAI_API_KEY", "oa-key")],
+            Some("nexus-key"),
+        )
+        .expect("key resolves");
+        assert_eq!(key.source(), KeySource::OpenAiEnv);
+
+        let err = resolve_with_env(
+            "https://api.fireworks.ai/inference/v1",
+            &[("OPENAI_API_KEY", "oa-key")],
+            None,
+        )
+        .expect_err("OPENAI_API_KEY must not be used for Fireworks");
+        assert!(matches!(err, ConfigError::MissingApiKey { .. }));
+    }
+
+    #[test]
+    fn nexus_is_used_only_for_fireworks_and_only_when_env_is_empty() {
+        let called = Cell::new(false);
+        let key = resolve_api_key_with(
+            "https://api.fireworks.ai/inference/v1",
+            |_| None,
+            || {
+                called.set(true);
+                Some(ApiKey::new("nexus-key", KeySource::NexusStored).expect("valid"))
+            },
+        )
+        .expect("nexus key resolves");
+        assert!(called.get());
+        assert_eq!(key.source(), KeySource::NexusStored);
+
+        let called = Cell::new(false);
+        let err = resolve_api_key_with(
+            "http://localhost:11434/v1",
+            |_| None,
+            || {
+                called.set(true);
+                Some(ApiKey::new("nexus-key", KeySource::NexusStored).expect("valid"))
+            },
+        )
+        .expect_err("non-fireworks must not use nexus");
+        assert!(!called.get());
+        assert!(matches!(err, ConfigError::MissingApiKey { .. }));
+
+        let called = Cell::new(false);
+        let key = resolve_api_key_with(
+            "https://api.fireworks.ai/inference/v1",
+            |name| (name == "FIREWORKS_API_KEY").then(|| "fw-env".to_owned()),
+            || {
+                called.set(true);
+                None
+            },
+        )
+        .expect("env key resolves");
+        assert!(!called.get());
+        assert_eq!(key.source(), KeySource::FireworksEnv);
+    }
+
+    #[test]
+    fn missing_key_error_is_actionable_and_never_contains_a_key() {
+        let err = resolve_with_env("https://api.fireworks.ai/inference/v1", &[], None)
+            .expect_err("missing key");
+        let message = err.to_string();
+        assert!(message.contains("WWPD_API_KEY"));
+        assert!(message.contains("FIREWORKS_API_KEY"));
+        assert!(message.contains("--offline"));
+
+        let err =
+            resolve_with_env("http://localhost:11434/v1", &[], None).expect_err("missing key");
+        let message = err.to_string();
+        assert!(message.contains("OPENAI_API_KEY"));
+        assert!(message.contains("--offline"));
+    }
+
+    #[test]
+    fn whitespace_only_env_value_falls_through() {
+        let key = resolve_with_env(
+            "https://api.fireworks.ai/inference/v1",
+            &[("WWPD_API_KEY", "   "), ("FIREWORKS_API_KEY", "fw-key")],
+            None,
+        )
+        .expect("falls through to fireworks env");
+        assert_eq!(key.source(), KeySource::FireworksEnv);
+    }
+
+    #[test]
+    fn invalid_env_key_is_rejected_without_echoing_it() {
+        let err = resolve_with_env(
+            "https://api.fireworks.ai/inference/v1",
+            &[("WWPD_API_KEY", "bad key with spaces")],
+            Some("nexus-key"),
+        )
+        .expect_err("invalid key");
+        let message = err.to_string();
+        assert!(message.contains("WWPD_API_KEY"));
+        assert!(!message.contains("bad key with spaces"));
+        assert!(!message.contains("nexus-key"));
+    }
+
+    #[test]
+    fn debug_output_redacts_key_material() {
+        let key = ApiKey::new("super-secret-value", KeySource::WwpdEnv).expect("valid");
+        let debug = format!("{key:?}");
+        assert!(!debug.contains("super-secret-value"));
+        assert!(debug.contains("REDACTED"));
+    }
+
+    #[test]
+    fn parses_node_major_versions() {
+        assert_eq!(parse_node_major("v24.22.1\n"), Some(24));
+        assert_eq!(parse_node_major("22.0.0"), Some(22));
+        assert_eq!(parse_node_major("V21.7.3"), Some(21));
+        assert_eq!(parse_node_major("not-a-version"), None);
+        assert_eq!(parse_node_major(""), None);
+    }
+
+    #[test]
+    fn parses_semver_triplets_for_nvm_sorting() {
+        assert_eq!(parse_semver_triplet("v22.11.0"), Some((22, 11, 0)));
+        assert_eq!(parse_semver_triplet("v24.1.0-rc.1"), Some((24, 1, 0)));
+        assert_eq!(parse_semver_triplet("nightly"), None);
+    }
+
+    #[test]
+    fn parses_nexus_export_output_formats() {
+        assert_eq!(
+            parse_nexus_key_output("fw_plain_key\n").as_deref(),
+            Some("fw_plain_key")
+        );
+        assert_eq!(
+            parse_nexus_key_output(r#"{"api_key":"fw_json_key"}"#).as_deref(),
+            Some("fw_json_key")
+        );
+        assert_eq!(
+            parse_nexus_key_output(r#"{"data":{"key":"fw_nested"}}"#).as_deref(),
+            Some("fw_nested")
+        );
+        assert_eq!(
+            parse_nexus_key_output("export FIREWORKS_API_KEY='fw_exported'").as_deref(),
+            Some("fw_exported")
+        );
+        assert_eq!(
+            parse_nexus_key_output("FIREWORKS_API_KEY=fw_kv\n").as_deref(),
+            Some("fw_kv")
+        );
+        assert_eq!(
+            parse_nexus_key_output("Fireworks Nexus\nFIREWORKS_API_KEY=fw_multi\n").as_deref(),
+            Some("fw_multi")
+        );
+        assert_eq!(parse_nexus_key_output("   \n"), None);
+        assert_eq!(parse_nexus_key_output("banner\nno key here\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_captures_output_and_kills_slow_commands() {
+        let mut quick = Command::new("/bin/sh");
+        quick
+            .arg("-c")
+            .arg("printf nexus-key-ok")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run_with_timeout(&mut quick, Duration::from_secs(2)).expect("quick output");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "nexus-key-ok");
+
+        let mut slow = Command::new("/bin/sh");
+        slow.arg("-c")
+            .arg("sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        assert!(run_with_timeout(&mut slow, Duration::from_millis(120)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nexus_discovery_invokes_exporter_and_validates_output() {
+        use crate::testutil::TempDir;
+
+        let home = TempDir::new("nexus-home");
+        let script = home.path().join(NEXUS_EXPORT_REL);
+        if let Some(parent) = script.parent() {
+            fs::create_dir_all(parent).expect("create exporter dir");
+        }
+        fs::write(&script, "printf '{\"api_key\":\"fw_from_nexus\"}'\n").expect("write exporter");
+
+        // /bin/sh executes the fake exporter script and ignores the extra CLI args.
+        let key = discover_nexus_key_with(home.path(), Path::new("/bin/sh")).expect("nexus key");
+        assert_eq!(key.source(), KeySource::NexusStored);
+        assert_eq!(key.expose_secret(), "fw_from_nexus");
+
+        fs::write(&script, "printf 'no key here'\n").expect("rewrite exporter");
+        assert!(discover_nexus_key_with(home.path(), Path::new("/bin/sh")).is_none());
+
+        fs::write(&script, "exit 3\n").expect("rewrite exporter");
+        assert!(discover_nexus_key_with(home.path(), Path::new("/bin/sh")).is_none());
+
+        assert!(discover_nexus_key_with(
+            Path::new("/tmp/wwpd-no-nexus-home-xyz"),
+            Path::new("/bin/sh")
+        )
+        .is_none());
+    }
+}

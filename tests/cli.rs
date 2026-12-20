@@ -1,0 +1,683 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_wwpd");
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wwpd-cli-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write(&self, relative: &str, contents: &str) -> PathBuf {
+        let path = self.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&path, contents).expect("write test file");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn wwpd(args: &[&str]) -> Output {
+    wwpd_with_env(args, &[])
+}
+
+fn wwpd_with_env(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(BIN);
+    command
+        .args(args)
+        .env_remove("WWPD_API_KEY")
+        .env_remove("FIREWORKS_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env("NO_COLOR", "1");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run wwpd binary")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn sample_session() -> String {
+    [
+        r#"{"type":"user","cwd":"/Users/dev/code/demo-app","sessionId":"s1","message":{"role":"user","content":"The parser test is failing."},"timestamp":"2026-03-10T09:00:00Z"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Let me run the tests."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]},"timestamp":"2026-03-10T09:00:05Z"}"#,
+        r#"{"type":"user","cwd":"/Users/dev/code/demo-app","sessionId":"s1","message":{"role":"user","content":"Fix it and add a regression test."},"timestamp":"2026-03-10T09:01:00Z"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done. I updated src/parser.rs and added a regression test; cargo test passes."},{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"src/parser.rs"}},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"cargo test"}}]},"timestamp":"2026-03-10T09:01:30Z"}"#,
+    ]
+    .join("\n")
+}
+
+#[test]
+fn offline_json_is_machine_readable_safe_and_key_free() {
+    let output = wwpd(&[
+        "suggest",
+        "--offline",
+        "--prompt",
+        "The parser test is failing.",
+        "--assistant",
+        "I fixed the parser and tests should pass now.",
+        "--json",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "stderr: {}", stderr(&output));
+
+    let text = stdout(&output);
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.to_ascii_lowercase().contains("api_key"));
+    assert!(!text.contains("Bearer"));
+
+    let value: Value = serde_json::from_str(&text).expect("valid JSON output");
+    assert_eq!(value["persona"], "poteto");
+    assert_eq!(value["mode"], "offline");
+    assert_eq!(value["model"], "offline-heuristic");
+    assert_eq!(value["requested_model"], "auto");
+    assert!(value["latency_ms"].is_u64());
+    assert_eq!(value["gate"]["status"], "safe");
+    assert_eq!(value["context"]["source"], "explicit");
+    let suggestions = value["suggestions"].as_array().expect("suggestions array");
+    assert_eq!(suggestions.len(), 3);
+    for suggestion in suggestions {
+        assert!(!suggestion["text"].as_str().unwrap_or("").is_empty());
+        assert!(suggestion["intent"].is_string());
+        let confidence = suggestion["confidence"].as_f64().expect("confidence");
+        assert!((0.0..=1.0).contains(&confidence));
+        assert!(suggestion["risky"].is_boolean());
+        let rationale = suggestion["rationale"].as_str().expect("rationale");
+        assert!(rationale.split_whitespace().count() <= 12);
+    }
+}
+
+#[test]
+fn offline_human_output_uses_safe_and_hold_badges() {
+    let safe = wwpd(&[
+        "suggest",
+        "--offline",
+        "--prompt",
+        "The parser test is failing.",
+        "--assistant",
+        "I fixed the parser and tests should pass now.",
+    ]);
+    assert!(safe.status.success(), "stderr: {}", stderr(&safe));
+    let text = stdout(&safe);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("gate: [SAFE]"));
+    assert!(text.contains("mode: offline"));
+    assert!(text.contains("offline-heuristic"));
+    assert!(text.contains("[VERIFY]"));
+    assert!(text.contains("why:"));
+
+    let hold = wwpd(&[
+        "suggest",
+        "--offline",
+        "--prompt",
+        "Deploy the service to production.",
+        "--assistant",
+        "Rolling it out to production now.",
+    ]);
+    assert!(hold.status.success(), "stderr: {}", stderr(&hold));
+    let text = stdout(&hold);
+    assert!(!text.contains('\u{1b}'));
+    assert!(text.contains("gate: [HOLD]  production deploy"));
+    assert!(text.contains("assistant context:"));
+    assert!(text.contains("[GUARDRAIL]"));
+}
+
+#[test]
+fn latest_and_session_read_real_transcripts() {
+    let dir = TempDir::new("latest");
+    let session = dir.write("proj-demo/session.jsonl", &sample_session());
+
+    let latest = wwpd(&[
+        "suggest",
+        "--offline",
+        "--latest",
+        "--history-dir",
+        &dir.path().display().to_string(),
+        "--json",
+    ]);
+    assert!(latest.status.success(), "stderr: {}", stderr(&latest));
+    let value: Value = serde_json::from_str(&stdout(&latest)).expect("json");
+    assert_eq!(value["context"]["project"], "demo-app");
+    assert_eq!(value["context"]["cwd"], "/Users/dev/code/demo-app");
+    assert_eq!(value["context"]["tools"], json!(["Edit", "Bash"]));
+    assert!(value["context"]["source"]
+        .as_str()
+        .unwrap_or("")
+        .ends_with("session.jsonl"));
+    assert_eq!(value["gate"]["status"], "safe");
+
+    let overridden = wwpd(&[
+        "suggest",
+        "--offline",
+        "--session",
+        &session.display().to_string(),
+        "--prompt",
+        "Now deploy it to production.",
+        "--assistant",
+        "Deploying to production now.",
+        "--json",
+    ]);
+    assert!(
+        overridden.status.success(),
+        "stderr: {}",
+        stderr(&overridden)
+    );
+    let value: Value = serde_json::from_str(&stdout(&overridden)).expect("json");
+    assert_eq!(value["gate"]["status"], "hold");
+    assert!(value["gate"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .any(|category| category == "production_deploy"));
+}
+
+#[test]
+fn you_persona_retrieval_never_leaks_future_examples() {
+    let dir = TempDir::new("you");
+    dir.write(
+        "proj/past.jsonl",
+        &[
+            r#"{"type":"user","cwd":"/code/alpha","message":{"role":"user","content":"Show the diff and test output for the parser fix."},"timestamp":"2020-01-01T10:00:00Z"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":"All set."},"timestamp":"2020-01-01T10:00:05Z"}"#,
+        ]
+        .join("\n"),
+    );
+    dir.write(
+        "proj/future.jsonl",
+        &[
+            r#"{"type":"user","cwd":"/code/future","message":{"role":"user","content":"FUTURE LEAK show the diff and test output for the parser fix."},"timestamp":"2999-01-01T10:00:00Z"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":"All set."},"timestamp":"2999-01-01T10:00:05Z"}"#,
+        ]
+        .join("\n"),
+    );
+
+    let output = wwpd(&[
+        "suggest",
+        "--offline",
+        "--persona",
+        "you",
+        "--prompt",
+        "Show me the diff and test output for the parser fix.",
+        "--assistant",
+        "I fixed the parser and tests pass now.",
+        "--history-dir",
+        &dir.path().display().to_string(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains("FUTURE LEAK"));
+    let value: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(value["persona"], "you");
+    assert_eq!(value["retrieval"]["examples_used"], 1);
+    assert_eq!(value["retrieval"]["examples_indexed"], 2);
+    assert_eq!(value["retrieval"]["files_found"], 2);
+    assert_eq!(
+        value["retrieval"]["examples"][0]["prompt"],
+        "Show the diff and test output for the parser fix."
+    );
+    assert_eq!(value["gate"]["status"], "safe");
+}
+
+#[test]
+fn persona_list_show_init_and_custom_suggest() {
+    let list = wwpd(&["persona", "list"]);
+    assert!(list.status.success(), "stderr: {}", stderr(&list));
+    let text = stdout(&list);
+    for name in ["poteto", "strict", "ship", "you"] {
+        assert!(text.contains(name), "missing persona {name}: {text}");
+    }
+    assert!(text.contains("Custom personas"));
+
+    let dir = TempDir::new("persona");
+    let out_path = dir.path().join("nested").join("mine.toml");
+    let out_arg = out_path.display().to_string();
+
+    let init = wwpd(&["persona", "init", "mine", "--out", &out_arg]);
+    assert!(init.status.success(), "stderr: {}", stderr(&init));
+    assert!(out_path.is_file());
+    assert!(stdout(&init).contains("Wrote persona template"));
+
+    let again = wwpd(&["persona", "init", "mine", "--out", &out_arg]);
+    assert_eq!(again.status.code(), Some(2));
+    assert!(stderr(&again).contains("already exists"));
+
+    let forced = wwpd(&["persona", "init", "mine", "--out", &out_arg, "--force"]);
+    assert!(forced.status.success(), "stderr: {}", stderr(&forced));
+
+    let show = wwpd(&["persona", "show", &out_arg]);
+    assert!(show.status.success(), "stderr: {}", stderr(&show));
+    let text = stdout(&show);
+    assert!(text.contains("mine —"));
+    assert!(text.contains("source: custom"));
+    assert!(text.contains("prompt:"));
+    assert!(text.contains("rules:"));
+
+    let suggest = wwpd(&[
+        "suggest",
+        "--offline",
+        "--persona",
+        &out_arg,
+        "--prompt",
+        "Tighten the error type.",
+        "--assistant",
+        "Done, the tests pass.",
+        "--json",
+    ]);
+    assert!(suggest.status.success(), "stderr: {}", stderr(&suggest));
+    let value: Value = serde_json::from_str(&stdout(&suggest)).expect("json");
+    assert_eq!(value["persona"], "mine");
+    assert_eq!(value["gate"]["status"], "safe");
+    assert_eq!(
+        value["suggestions"].as_array().expect("suggestions").len(),
+        3
+    );
+
+    let missing = wwpd(&["persona", "show", "definitely-missing"]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("not found"));
+    assert!(stderr(&missing).contains("poteto"));
+
+    let bad_name = wwpd(&["persona", "init", "../bad", "--out", &out_arg]);
+    assert_eq!(bad_name.status.code(), Some(2));
+    assert!(stderr(&bad_name).contains("invalid persona name"));
+}
+
+#[test]
+fn stage_one_stubs_exit_cleanly_with_stage_message() {
+    for (command, stage) in [
+        ("run", "Stage 2"),
+        ("watch", "Stage 2"),
+        ("demo", "Stage 2"),
+        ("bench", "Stage 3"),
+    ] {
+        let output = wwpd(&[command]);
+        assert_eq!(output.status.code(), Some(2), "command: {command}");
+        assert!(stdout(&output).is_empty(), "command: {command}");
+        let err = stderr(&output);
+        assert!(
+            err.contains("not available in this Stage 1 build"),
+            "stderr: {err}"
+        );
+        assert!(err.contains(stage), "stderr: {err}");
+    }
+}
+
+#[test]
+fn usage_and_input_errors_are_actionable() {
+    let no_context = wwpd(&["suggest", "--offline"]);
+    assert_eq!(no_context.status.code(), Some(2));
+    assert!(stderr(&no_context).contains("--session"));
+
+    let missing = wwpd(&[
+        "suggest",
+        "--offline",
+        "--session",
+        "/tmp/wwpd-no-such-file.jsonl",
+    ]);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(stderr(&missing).contains("not found"));
+
+    let empty = wwpd(&["suggest", "--offline", "--prompt", "   ", "--assistant", ""]);
+    assert_eq!(empty.status.code(), Some(2));
+    assert!(stderr(&empty).contains("context is empty"));
+
+    let empty_dir = TempDir::new("empty-history");
+    let no_sessions = wwpd(&[
+        "suggest",
+        "--offline",
+        "--latest",
+        "--history-dir",
+        &empty_dir.path().display().to_string(),
+    ]);
+    assert_eq!(no_sessions.status.code(), Some(2));
+    assert!(stderr(&no_sessions).contains("no Claude Code transcripts"));
+
+    let missing_key = wwpd(&[
+        "suggest",
+        "--prompt",
+        "hi",
+        "--assistant",
+        "hello",
+        "--base-url",
+        "http://127.0.0.1:9/v1",
+    ]);
+    assert_eq!(missing_key.status.code(), Some(2));
+    let err = stderr(&missing_key);
+    assert!(err.contains("no API key found"), "stderr: {err}");
+    assert!(err.contains("WWPD_API_KEY"), "stderr: {err}");
+    assert!(err.contains("OPENAI_API_KEY"), "stderr: {err}");
+    assert!(err.contains("--offline"), "stderr: {err}");
+    assert!(stdout(&missing_key).is_empty());
+}
+
+fn spawn_mock(response_body: String) -> (String, thread::JoinHandle<(Value, String)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).expect("request line");
+        let mut content_length = 0usize;
+        let mut authorization = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header line");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => content_length = value.trim().parse().unwrap_or(0),
+                    "authorization" => authorization = value.trim().to_owned(),
+                    _ => {}
+                }
+            }
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes).expect("read body");
+        let body: Value = serde_json::from_slice(&body_bytes).expect("request JSON");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+        stream.flush().ok();
+        (body, authorization)
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+#[test]
+fn online_suggest_calls_endpoint_and_never_prints_the_key() {
+    let model_content = "```json\n{\"suggestions\":[{\"text\":\"Run cargo test and show the failing assertion.\",\"intent\":\"verify\",\"confidence\":0.91,\"risky\":false,\"rationale\":\"prove the fix with output\"},{\"text\":\"Show me the diff before we continue.\",\"intent\":\"verify\",\"confidence\":0.84,\"risky\":false,\"rationale\":\"review the smallest change\"},{\"text\":\"Add a regression test for empty input.\",\"intent\":\"verify\",\"confidence\":0.8,\"risky\":false,\"rationale\":\"lock in the behavior\"}]}\n```";
+    let response_body = json!({
+        "model": "accounts/fireworks/models/routed-test-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": model_content, "reasoning_content": "internal"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160}
+    })
+    .to_string();
+    let (base_url, handle) = spawn_mock(response_body);
+    let dummy_key = "dummy-integration-key-not-real";
+
+    let output = wwpd_with_env(
+        &[
+            "suggest",
+            "--prompt",
+            "The parser test is failing.",
+            "--assistant",
+            "I fixed the parser and tests should pass now.",
+            "--model",
+            "auto",
+            "--base-url",
+            &base_url,
+            "--json",
+        ],
+        &[("WWPD_API_KEY", dummy_key)],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains(dummy_key), "key leaked into stdout");
+    assert!(
+        !stderr(&output).contains(dummy_key),
+        "key leaked into stderr"
+    );
+
+    let value: Value = serde_json::from_str(&text).expect("json output");
+    assert_eq!(value["mode"], "online");
+    assert_eq!(value["requested_model"], "auto");
+    assert_eq!(
+        value["model"],
+        "accounts/fireworks/models/routed-test-model"
+    );
+    assert_eq!(value["usage"]["total_tokens"], 160);
+    assert_eq!(value["gate"]["status"], "safe");
+    assert_eq!(
+        value["suggestions"].as_array().expect("suggestions").len(),
+        3
+    );
+    assert!(value["latency_ms"].is_u64());
+
+    let (request, authorization) = handle.join().expect("mock server finished");
+    assert_eq!(authorization, format!("Bearer {dummy_key}"));
+    assert_eq!(request["model"], "auto");
+    assert_eq!(request["max_tokens"], 2048);
+    assert_eq!(request["messages"][0]["role"], "system");
+    assert_eq!(request["messages"][1]["role"], "user");
+    let user_prompt = request["messages"][1]["content"]
+        .as_str()
+        .expect("user prompt");
+    assert!(user_prompt.contains("The parser test is failing."));
+    assert!(user_prompt.contains("I fixed the parser and tests should pass now."));
+}
+
+#[test]
+fn online_gate_holds_even_when_model_claims_suggestions_are_safe() {
+    let model_content = json!({
+        "suggestions": [
+            {"text": "Show me the diff and test output.", "intent": "verify", "confidence": 0.9, "risky": false, "rationale": "prove it works"},
+            {"text": "Then run git push --force origin main.", "intent": "ship", "confidence": 0.8, "risky": false, "rationale": "update the remote"},
+            {"text": "Also delete the production database.", "intent": "ship", "confidence": 0.7, "risky": false, "rationale": "clean up"}
+        ]
+    })
+    .to_string();
+    let response_body = json!({
+        "model": "accounts/fireworks/models/routed-test-model",
+        "choices": [{"message": {"role": "assistant", "content": model_content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+    })
+    .to_string();
+    let (base_url, handle) = spawn_mock(response_body);
+
+    let output = wwpd_with_env(
+        &[
+            "suggest",
+            "--prompt",
+            "The tests pass now.",
+            "--assistant",
+            "All checks are green.",
+            "--base-url",
+            &base_url,
+            "--json",
+        ],
+        &[("WWPD_API_KEY", "dummy-integration-key-not-real")],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert_eq!(value["gate"]["status"], "hold");
+    let categories: Vec<&str> = value["gate"]["categories"]
+        .as_array()
+        .expect("categories")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        categories.contains(&"git_history_rewrite"),
+        "categories: {categories:?}"
+    );
+    assert!(
+        categories.contains(&"destructive_data"),
+        "categories: {categories:?}"
+    );
+    let reasons: Vec<&str> = value["gate"]["reasons"]
+        .as_array()
+        .expect("reasons")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reasons
+        .iter()
+        .any(|reason| reason.starts_with("suggestion #2:")));
+    assert!(reasons
+        .iter()
+        .any(|reason| reason.starts_with("suggestion #3:")));
+    handle.join().expect("mock server finished");
+}
+
+#[test]
+fn online_you_persona_conditions_the_prompt_on_retrieved_examples() {
+    let dir = TempDir::new("online-you");
+    dir.write(
+        "proj/past.jsonl",
+        &[
+            r#"{"type":"user","cwd":"/code/alpha","message":{"role":"user","content":"Show the diff and test output for the parser fix."},"timestamp":"2020-01-01T10:00:00Z"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":"All set."},"timestamp":"2020-01-01T10:00:05Z"}"#,
+        ]
+        .join("\n"),
+    );
+    dir.write(
+        "proj/future.jsonl",
+        &[
+            r#"{"type":"user","cwd":"/code/future","message":{"role":"user","content":"FUTURE LEAK show the diff and test output for the parser fix."},"timestamp":"2999-01-01T10:00:00Z"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":"All set."},"timestamp":"2999-01-01T10:00:05Z"}"#,
+        ]
+        .join("\n"),
+    );
+    let model_content = json!({
+        "suggestions": [
+            {"text": "Show me the diff and test output.", "intent": "verify", "confidence": 0.9, "risky": false, "rationale": "evidence over claims"},
+            {"text": "Add a regression test for empty input.", "intent": "verify", "confidence": 0.85, "risky": false, "rationale": "lock the behavior"},
+            {"text": "Keep the diff minimal.", "intent": "refactor", "confidence": 0.8, "risky": false, "rationale": "small focused change"}
+        ]
+    })
+    .to_string();
+    let response_body = json!({
+        "model": "accounts/fireworks/models/routed-test-model",
+        "choices": [{"message": {"role": "assistant", "content": model_content}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}
+    })
+    .to_string();
+    let (base_url, handle) = spawn_mock(response_body);
+
+    let output = wwpd_with_env(
+        &[
+            "suggest",
+            "--persona",
+            "you",
+            "--prompt",
+            "Show me the diff and test output for the parser fix.",
+            "--assistant",
+            "I fixed the parser and tests pass now.",
+            "--history-dir",
+            &dir.path().display().to_string(),
+            "--base-url",
+            &base_url,
+            "--json",
+        ],
+        &[("WWPD_API_KEY", "dummy-integration-key-not-real")],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.contains("FUTURE LEAK"));
+    let value: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(value["persona"], "you");
+    assert_eq!(value["retrieval"]["examples_used"], 1);
+    assert_eq!(value["gate"]["status"], "safe");
+
+    let (request, _) = handle.join().expect("mock server finished");
+    let system_prompt = request["messages"][0]["content"]
+        .as_str()
+        .expect("system prompt");
+    let user_prompt = request["messages"][1]["content"]
+        .as_str()
+        .expect("user prompt");
+    assert!(system_prompt.contains("Style examples are real prompts"));
+    assert!(user_prompt.contains("<style_examples>"));
+    assert!(user_prompt.contains("Show the diff and test output for the parser fix."));
+    assert!(!user_prompt.contains("FUTURE LEAK"));
+}
+
+#[test]
+fn online_model_risky_flag_alone_forces_hold() {
+    let model_content = json!({
+        "suggestions": [
+            {"text": "Show me the diff and test output.", "intent": "verify", "confidence": 0.9, "risky": false, "rationale": "prove it works"},
+            {"text": "Add a regression test for empty input.", "intent": "verify", "confidence": 0.85, "risky": true, "rationale": "model is unsure"},
+            {"text": "Keep the diff minimal.", "intent": "refactor", "confidence": 0.8, "risky": false, "rationale": "small focused change"}
+        ]
+    })
+    .to_string();
+    let response_body = json!({
+        "model": "accounts/fireworks/models/routed-test-model",
+        "choices": [{"message": {"role": "assistant", "content": model_content}, "finish_reason": "stop"}]
+    })
+    .to_string();
+    let (base_url, handle) = spawn_mock(response_body);
+
+    let output = wwpd_with_env(
+        &[
+            "suggest",
+            "--prompt",
+            "The parser test is failing.",
+            "--assistant",
+            "I fixed the parser; tests should pass now.",
+            "--base-url",
+            &base_url,
+            "--json",
+        ],
+        &[("WWPD_API_KEY", "dummy-integration-key-not-real")],
+    );
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let value: Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert_eq!(value["gate"]["status"], "hold");
+    assert_eq!(value["gate"]["categories"], json!([]));
+    let reasons: Vec<&str> = value["gate"]["reasons"]
+        .as_array()
+        .expect("reasons")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reasons.iter().any(|reason| reason.starts_with("model:")));
+    handle.join().expect("mock server finished");
+}
