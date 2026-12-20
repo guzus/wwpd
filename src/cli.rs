@@ -171,6 +171,10 @@ pub struct RunArgs {
     #[arg(long, value_name = "MS", default_value_t = 1200)]
     pub idle_ms: u64,
 
+    /// Suppress inline stdout status banners/notices (used by `wwpd fleet` so full-screen TUIs like Claude Code stay intact)
+    #[arg(long)]
+    pub no_banner: bool,
+
     /// Optional JSONL audit log of predictions, gate verdicts, and actions
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub log_file: Option<PathBuf>,

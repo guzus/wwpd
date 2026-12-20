@@ -1755,8 +1755,10 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     }
 
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let show_banner = !args.no_banner;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    let mut quiet_sink = std::io::sink();
 
     let mut state = AutopilotState::new(
         args.auto,
@@ -1787,6 +1789,24 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     loop {
         let now = Instant::now();
 
+        let mut dispatch = |actions: Vec<Action>,
+                            state: &mut AutopilotState,
+                            writer: &mut dyn Write,
+                            out: &mut std::io::StdoutLock<'_>,
+                            log_file: &mut Option<File>,
+                            freshness: &FreshnessSpec| {
+            let banner_out: &mut dyn Write = if show_banner { out } else { &mut quiet_sink };
+            execute_actions(
+                actions,
+                state,
+                writer,
+                banner_out,
+                log_file,
+                color,
+                Some(freshness),
+            );
+        };
+
         while let Ok(chunk) = out_rx.try_recv() {
             let _ = out.write_all(&chunk);
             let _ = out.flush();
@@ -1808,14 +1828,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     // Drop any in-flight prediction so it can never arm a
                     // countdown after new child output arrived.
                     pending = None;
-                    execute_actions(
+                    dispatch(
                         stale,
                         &mut state,
                         writer.as_mut(),
                         &mut out,
                         &mut log_file,
-                        color,
-                        Some(&freshness),
+                        &freshness,
                     );
                 }
             }
@@ -1829,14 +1848,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                         input_closed = true;
                         if stdin_is_tty {
                             let actions = state.on_input_disconnected();
-                            execute_actions(
+                            dispatch(
                                 actions,
                                 &mut state,
                                 writer.as_mut(),
                                 &mut out,
                                 &mut log_file,
-                                color,
-                                Some(&freshness),
+                                &freshness,
                             );
                         }
                         break;
@@ -1861,14 +1879,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                     let _ = writer.flush();
                                 }
                             }
-                            execute_actions(
+                            dispatch(
                                 outcome.actions,
                                 &mut state,
                                 writer.as_mut(),
                                 &mut out,
                                 &mut log_file,
-                                color,
-                                Some(&freshness),
+                                &freshness,
                             );
                         }
                         InputMsg::Paste(text) => {
@@ -1878,27 +1895,25 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                 let _ = writer.write_all(payload.as_bytes());
                                 let _ = writer.flush();
                             }
-                            execute_actions(
+                            dispatch(
                                 outcome.actions,
                                 &mut state,
                                 writer.as_mut(),
                                 &mut out,
                                 &mut log_file,
-                                color,
-                                Some(&freshness),
+                                &freshness,
                             );
                         }
                         InputMsg::Disconnected => {
                             input_closed = true;
                             let actions = state.on_input_disconnected();
-                            execute_actions(
+                            dispatch(
                                 actions,
                                 &mut state,
                                 writer.as_mut(),
                                 &mut out,
                                 &mut log_file,
-                                color,
-                                Some(&freshness),
+                                &freshness,
                             );
                         }
                     },
@@ -1915,19 +1930,20 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                 Ok(output) => {
                     let data = PredictionData::from_output(&output, auth_source.as_deref());
                     let actions = state.prediction_ready(now, hash, data);
-                    execute_actions(
+                    dispatch(
                         actions,
                         &mut state,
                         writer.as_mut(),
                         &mut out,
                         &mut log_file,
-                        color,
-                        Some(&freshness),
+                        &freshness,
                     );
                 }
                 Err(error) => {
-                    let _ = write!(out, "\r\nwwpd: prediction failed: {error}\r\n");
-                    let _ = out.flush();
+                    if show_banner {
+                        let _ = write!(out, "\r\nwwpd: prediction failed: {error}\r\n");
+                        let _ = out.flush();
+                    }
                     if matches!(state.phase(), Phase::Predicting { .. }) {
                         state.phase = Phase::Idle;
                     }
@@ -1966,14 +1982,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     SessionPollOutcome::Ambiguous => {
                         session_binding_ambiguous = true;
                         let actions = state.on_ambiguous_sessions();
-                        execute_actions(
+                        dispatch(
                             actions,
                             &mut state,
                             writer.as_mut(),
                             &mut out,
                             &mut log_file,
-                            color,
-                            Some(&freshness),
+                            &freshness,
                         );
                     }
                 }
@@ -1997,14 +2012,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                 {
                                     pending = None;
                                     let stale = state.on_substantive_output();
-                                    execute_actions(
+                                    dispatch(
                                         stale,
                                         &mut state,
                                         writer.as_mut(),
                                         &mut out,
                                         &mut log_file,
-                                        color,
-                                        Some(&freshness),
+                                        &freshness,
                                     );
                                 }
                             }
@@ -2029,14 +2043,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                             context,
                                             turn_hash,
                                         );
-                                        execute_actions(
+                                        dispatch(
                                             actions,
                                             &mut state,
                                             writer.as_mut(),
                                             &mut out,
                                             &mut log_file,
-                                            color,
-                                            Some(&freshness),
+                                            &freshness,
                                         );
                                     }
                                 }
@@ -2078,14 +2091,13 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                                     hash,
                                 );
                                 current_context_hash = Some(hash);
-                                execute_actions(
+                                dispatch(
                                     actions,
                                     &mut state,
                                     writer.as_mut(),
                                     &mut out,
                                     &mut log_file,
-                                    color,
-                                    Some(&freshness),
+                                    &freshness,
                                 );
                             }
                         }
@@ -2096,25 +2108,23 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
 
         // Verify input generation + context hash remain unchanged at injection.
         let stale_actions = state.invalidate_if_stale(current_context_hash);
-        execute_actions(
+        dispatch(
             stale_actions,
             &mut state,
             writer.as_mut(),
             &mut out,
             &mut log_file,
-            color,
-            Some(&freshness),
+            &freshness,
         );
 
         let tick_actions = state.tick(now);
-        execute_actions(
+        dispatch(
             tick_actions,
             &mut state,
             writer.as_mut(),
             &mut out,
             &mut log_file,
-            color,
-            Some(&freshness),
+            &freshness,
         );
 
         match child.try_wait() {

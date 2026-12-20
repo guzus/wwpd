@@ -186,7 +186,7 @@ fn build_fleet_plan_with_config(
             None => String::new(),
         };
         let mut run_cmd = format!(
-            "{env_prefix}{bin} run --persona {} --model {} --base-url {} --auto-delay-ms {} --max-auto-turns {} --log-file {}",
+            "{env_prefix}{bin} run --no-banner --persona {} --model {} --base-url {} --auto-delay-ms {} --max-auto-turns {} --log-file {}",
             shell_quote(&slot.persona),
             shell_quote(&args.model),
             shell_quote(&args.base_url),
@@ -451,6 +451,10 @@ mod tests {
         // new-session + side-by-side feed split + select-pane 0
         assert_eq!(plan.tmux_commands.len(), 3);
         assert_eq!(plan.tmux_commands[0][0], "new-session");
+        assert!(plan.tmux_commands[0]
+            .last()
+            .unwrap()
+            .contains(" run --no-banner "));
         assert!(plan.tmux_commands[1].contains(&"-h".to_owned()));
         assert!(plan.tmux_commands[1].last().unwrap().contains("feed"));
     }
