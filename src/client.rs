@@ -395,25 +395,38 @@ pub fn strip_code_fences(raw: &str) -> String {
     body.trim().to_owned()
 }
 
-/// Extract a JSON value from raw model output.
+/// Extract the cleaned JSON text from raw model output.
 ///
-/// Tries direct parsing, then fence stripping, then the outermost `{...}` or
-/// `[...]` slice (for short prose wrappers around the JSON).
-pub fn extract_json_value(raw: &str) -> Option<Value> {
+/// Tries the raw trimmed text, then fence stripping, then the outermost
+/// `{...}` or `[...]` slice (for short prose wrappers around the JSON). The
+/// returned text is validated as JSON so callers can safely scan it before
+/// `serde_json` collapses duplicate object keys.
+pub fn extract_json_text(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-        return Some(value);
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Some(trimmed.to_owned());
     }
     let stripped = strip_code_fences(trimmed);
-    if let Ok(value) = serde_json::from_str::<Value>(&stripped) {
-        return Some(value);
+    if serde_json::from_str::<Value>(&stripped).is_ok() {
+        return Some(stripped);
     }
     let start = stripped.find(['{', '['])?;
     let end = stripped.rfind(['}', ']'])?;
     if end <= start {
         return None;
     }
-    serde_json::from_str::<Value>(&stripped[start..=end]).ok()
+    let candidate = &stripped[start..=end];
+    serde_json::from_str::<Value>(candidate)
+        .ok()
+        .map(|_| candidate.to_owned())
+}
+
+/// Extract a JSON value from raw model output.
+///
+/// Tries direct parsing, then fence stripping, then the outermost `{...}` or
+/// `[...]` slice (for short prose wrappers around the JSON).
+pub fn extract_json_value(raw: &str) -> Option<Value> {
+    extract_json_text(raw).and_then(|text| serde_json::from_str(&text).ok())
 }
 
 #[cfg(test)]

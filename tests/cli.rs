@@ -1439,6 +1439,19 @@ fn non_fireworks_base_url_never_sends_fireworks_or_nexus_key() {
 }
 
 #[test]
+fn run_non_tty_online_auto_is_refused() {
+    let command = wwpd_command(&["run", "--auto", "--", "/bin/sh", "-c", "true"], &[]);
+    let output = run_with_timeout(command, Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("requires an interactive terminal (TTY) in online mode"),
+        "stderr: {err}"
+    );
+    assert!(err.contains("--dry-run-auto or --offline"), "stderr: {err}");
+}
+
+#[test]
 fn run_reports_ambiguous_concurrent_sessions_and_disables_auto_injection() {
     use std::time::{Duration, SystemTime};
     let dir = TempDir::new("run-ambiguous");

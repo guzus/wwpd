@@ -129,7 +129,11 @@ pub struct KeyOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Write `format!("{text}\r")` into the PTY master.
-    Inject { text: String, auto: bool },
+    Inject {
+        text: String,
+        auto: bool,
+        context_hash: u64,
+    },
     /// Log what autopilot would have sent without injecting.
     DryRun { text: String },
     /// Re-render the status banner from current state.
@@ -431,9 +435,11 @@ impl AutopilotState {
             return actions;
         }
 
-        let top = match &self.phase {
-            Phase::ReadySafe { data, .. } => data.top_prompt(),
-            _ => None,
+        let (top, context_hash) = match &self.phase {
+            Phase::ReadySafe {
+                data, context_hash, ..
+            } => (data.top_prompt(), *context_hash),
+            _ => (None, 0),
         };
         let Some(text) = top else {
             if let Phase::ReadySafe { deadline, .. } = &mut self.phase {
@@ -450,7 +456,11 @@ impl AutopilotState {
         } else {
             // AutoSent logging and auto_turns increment happen only after the
             // PTY write succeeds in `execute_actions`.
-            actions.push(Action::Inject { text, auto: true });
+            actions.push(Action::Inject {
+                text,
+                auto: true,
+                context_hash,
+            });
         }
         actions.push(Action::RenderBanner);
         actions
@@ -475,28 +485,36 @@ impl AutopilotState {
         self.on_user_input(true, "user paste")
     }
 
-    /// Invalidate a pending countdown/suggestion when substantive PTY output
-    /// arrives from the child.
+    /// Invalidate a pending countdown/suggestion or in-flight prediction when
+    /// substantive PTY output arrives from the child.
     pub fn on_substantive_output(&mut self) -> Vec<Action> {
-        if matches!(&self.phase, Phase::ReadySafe { .. }) {
-            let was_countdown = matches!(
-                &self.phase,
-                Phase::ReadySafe {
-                    deadline: Some(_),
-                    ..
+        match &self.phase {
+            Phase::ReadySafe { .. } => {
+                let was_countdown = matches!(
+                    &self.phase,
+                    Phase::ReadySafe {
+                        deadline: Some(_),
+                        ..
+                    }
+                );
+                self.phase = Phase::Idle;
+                let mut actions = Vec::new();
+                if was_countdown {
+                    actions.push(Action::Log(AuditEvent::AutoCanceled {
+                        reason: "new PTY output".to_owned(),
+                    }));
                 }
-            );
-            self.phase = Phase::Idle;
-            let mut actions = Vec::new();
-            if was_countdown {
-                actions.push(Action::Log(AuditEvent::AutoCanceled {
-                    reason: "new PTY output".to_owned(),
-                }));
+                actions.push(Action::RenderBanner);
+                actions
             }
-            actions.push(Action::RenderBanner);
-            return actions;
+            Phase::Predicting { .. } => {
+                // A stale in-flight prediction must never arm a countdown
+                // after new child output has arrived.
+                self.phase = Phase::Idle;
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
-        Vec::new()
     }
 
     /// Disengage autopilot when the input-reader thread disconnects so
@@ -682,15 +700,22 @@ impl AutopilotState {
 
     fn on_ctrl_g(&mut self) -> KeyOutcome {
         match &self.phase {
-            Phase::ReadySafe { data, .. } => {
+            Phase::ReadySafe {
+                data, context_hash, ..
+            } => {
                 if let Some(text) = data.top_prompt() {
+                    let context_hash = *context_hash;
                     self.phase = Phase::Idle;
                     return KeyOutcome {
                         consumed: true,
                         forward: false,
                         actions: vec![
                             Action::Log(AuditEvent::ManualAccept { text: text.clone() }),
-                            Action::Inject { text, auto: false },
+                            Action::Inject {
+                                text,
+                                auto: false,
+                                context_hash,
+                            },
                             Action::RenderBanner,
                         ],
                     };
@@ -778,9 +803,11 @@ impl AutopilotState {
             }
         );
         if is_countdown {
-            let top = match &self.phase {
-                Phase::ReadySafe { data, .. } => data.top_prompt(),
-                _ => None,
+            let (top, context_hash) = match &self.phase {
+                Phase::ReadySafe {
+                    data, context_hash, ..
+                } => (data.top_prompt(), *context_hash),
+                _ => (None, 0),
             };
             if let Some(text) = top {
                 if !self.can_auto_send() {
@@ -816,7 +843,14 @@ impl AutopilotState {
                         Action::RenderBanner,
                     ]
                 } else {
-                    vec![Action::Inject { text, auto: true }, Action::RenderBanner]
+                    vec![
+                        Action::Inject {
+                            text,
+                            auto: true,
+                            context_hash,
+                        },
+                        Action::RenderBanner,
+                    ]
                 };
                 return KeyOutcome {
                     consumed: true,
@@ -902,7 +936,7 @@ pub fn render_banner(state: &AutopilotState, now: Instant, color: bool) -> Optio
                 lines.push("│ risk gate returned [HOLD] with no detail".to_owned());
             } else {
                 for reason in &data.gate.reasons {
-                    lines.push(format!("│ - {reason}"));
+                    lines.push(format!("│ - {}", pty::sanitize_for_display(reason)));
                 }
             }
             lines.push(
@@ -916,7 +950,10 @@ pub fn render_banner(state: &AutopilotState, now: Instant, color: bool) -> Optio
             let status = if state.autopilot_enabled { "ON" } else { "OFF" };
             let header = format!(
                 "[WWPD AUTOPILOT: {} · {} · {}ms · {}]",
-                status, data.meta.persona, data.meta.latency_ms, data.meta.model
+                status,
+                pty::sanitize_for_display(&data.meta.persona),
+                data.meta.latency_ms,
+                pty::sanitize_for_display(&data.meta.model)
             );
             let code = if state.autopilot_enabled {
                 "\x1b[36;1m"
@@ -934,7 +971,10 @@ pub fn render_banner(state: &AutopilotState, now: Instant, color: bool) -> Optio
                 lines.push(format!(
                     "│ {}",
                     paint(
-                        &format!("autopilot disengaged: {reason}"),
+                        &format!(
+                            "autopilot disengaged: {}",
+                            pty::sanitize_for_display(reason)
+                        ),
                         "\x1b[33;1m",
                         color
                     )
@@ -946,7 +986,7 @@ pub fn render_banner(state: &AutopilotState, now: Instant, color: bool) -> Optio
                 lines.push(format!(
                     "│ {}. {intent} {confidence}  {}",
                     index + 1,
-                    suggestion.text
+                    pty::sanitize_for_display(&suggestion.text)
                 ));
             }
             if let Some(deadline) = deadline {
@@ -1001,6 +1041,27 @@ enum InputMsg {
     Disconnected,
 }
 
+enum InputDrain {
+    Message(InputMsg),
+    Empty,
+    Disconnected,
+}
+
+fn classify_input_drain(result: Result<InputMsg, mpsc::TryRecvError>) -> InputDrain {
+    match result {
+        Ok(message) => InputDrain::Message(message),
+        Err(mpsc::TryRecvError::Empty) => InputDrain::Empty,
+        Err(mpsc::TryRecvError::Disconnected) => InputDrain::Disconnected,
+    }
+}
+
+/// Strip embedded bracketed-paste delimiters and re-frame pasted text so
+/// newlines stay editable pasted content instead of executing commands.
+fn bracketed_paste_payload(text: &str) -> String {
+    let sanitized = text.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    format!("\x1b[200~{sanitized}\x1b[201~")
+}
+
 /// Find all main-session transcripts modified at or after `since` whose
 /// recorded working directory matches `cwd` (directly or via the Claude
 /// project directory encoding).
@@ -1031,20 +1092,26 @@ fn find_updated_sessions(
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
+fn canonical_or_clean(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let mut cleaned = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    cleaned
+}
+
 fn session_matches_cwd(path: &Path, parsed: &transcript::Transcript, cwd: &Path) -> bool {
     if let Some(session_cwd) = parsed.cwd.as_deref() {
-        let session_cwd = Path::new(session_cwd);
-        if session_cwd == cwd {
-            return true;
-        }
-        if let (Ok(session_canon), Ok(cwd_canon)) = (
-            std::fs::canonicalize(session_cwd),
-            std::fs::canonicalize(cwd),
-        ) {
-            if session_canon == cwd_canon {
-                return true;
-            }
-        }
+        return canonical_or_clean(Path::new(session_cwd)) == canonical_or_clean(cwd);
     }
     let Some(parent_name) = path
         .parent()
@@ -1141,6 +1208,103 @@ fn assistant_entry_completed(entry: &Value) -> bool {
     }
 }
 
+/// Hash covering the full turn context, including every tool call so
+/// tool-only transcript updates never look unchanged.
+fn turn_context_hash(turn: &transcript::Turn) -> u64 {
+    let mut parts: Vec<String> = Vec::with_capacity(3 + turn.tools.len() * 2);
+    parts.push("ctx".to_owned());
+    parts.push(turn.user_prompt.clone());
+    parts.push(turn.assistant_text.clone());
+    for tool in &turn.tools {
+        parts.push(tool.name.clone());
+        parts.push(tool.summary.clone());
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    transcript::stable_hash(&refs)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionPollOutcome {
+    Unchanged,
+    Bind(PathBuf),
+    Ambiguous,
+}
+
+/// Decide whether session discovery should bind a session or declare
+/// concurrent-session ambiguity on this poll cycle.
+fn poll_session_discovery(
+    explicit_session: bool,
+    already_ambiguous: bool,
+    session_path: Option<&Path>,
+    history_dir: Option<&Path>,
+    launch_time: SystemTime,
+    launch_cwd: Option<&Path>,
+) -> SessionPollOutcome {
+    if explicit_session || already_ambiguous {
+        return SessionPollOutcome::Unchanged;
+    }
+    let (Some(dir), Some(cwd)) = (history_dir, launch_cwd) else {
+        return SessionPollOutcome::Unchanged;
+    };
+    let matches = find_updated_sessions(dir, launch_time, Some(cwd));
+    if matches.len() > 1 {
+        return SessionPollOutcome::Ambiguous;
+    }
+    if session_path.is_none() {
+        if let Some(path) = matches.into_iter().next() {
+            return SessionPollOutcome::Bind(path);
+        }
+    }
+    SessionPollOutcome::Unchanged
+}
+
+/// Everything needed to synchronously re-verify freshness right before any
+/// PTY injection.
+#[derive(Debug, Clone)]
+struct FreshnessSpec {
+    session_path: Option<PathBuf>,
+    explicit_session: bool,
+    history_dir: Option<PathBuf>,
+    launch_time: SystemTime,
+    launch_cwd: Option<PathBuf>,
+}
+
+/// Synchronously verify, immediately before an injection, that the bound
+/// transcript turn is still complete, its full signature (including tools)
+/// still matches the expected context hash, and no second concurrent matching
+/// session has appeared.
+fn verify_fresh_before_inject(
+    spec: &FreshnessSpec,
+    expected_context_hash: u64,
+) -> Result<(), String> {
+    let Some(path) = spec.session_path.as_deref() else {
+        return Ok(());
+    };
+    if !turn_completed(path) {
+        return Err("transcript turn is no longer complete".to_owned());
+    }
+    let parsed = transcript::parse_transcript_file(path)
+        .map_err(|err| format!("could not re-read transcript: {err}"))?;
+    let Some((_turn_index, turn)) = parsed.current_turn() else {
+        return Err("transcript has no current turn".to_owned());
+    };
+    if turn_context_hash(turn) != expected_context_hash {
+        return Err("transcript context changed before injection".to_owned());
+    }
+    if !spec.explicit_session {
+        if let (Some(dir), Some(cwd)) = (spec.history_dir.as_deref(), spec.launch_cwd.as_deref()) {
+            let matches = find_updated_sessions(dir, spec.launch_time, Some(cwd));
+            if matches.len() > 1 {
+                return Err(
+                    "ambiguous concurrent Claude sessions; pass --session <path> to bind"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn can_start_prediction(state: &AutopilotState) -> bool {
     !state.user_composing() && matches!(state.phase(), Phase::Idle | Phase::ReadySafe { .. })
 }
@@ -1151,7 +1315,8 @@ fn start_prediction(
     pending: &mut Option<(u64, u64)>,
     pred_tx: &Sender<(u64, u64, SuggestContext)>,
     context: SuggestContext,
-) -> (Vec<Action>, u64) {
+    context_hash: u64,
+) -> Vec<Action> {
     let mut actions = Vec::new();
     if matches!(
         state.phase(),
@@ -1164,16 +1329,11 @@ fn start_prediction(
             reason: "new context arrived".to_owned(),
         }));
     }
-    let context_hash = transcript::stable_hash(&[
-        "ctx",
-        context.user_prompt.as_str(),
-        context.assistant_text.as_str(),
-    ]);
     *generation += 1;
     *pending = Some((*generation, context_hash));
     actions.extend(state.begin_prediction(context_hash));
     let _ = pred_tx.send((*generation, context_hash, context));
-    (actions, context_hash)
+    actions
 }
 
 /// Validate and re-gate the exact payload immediately before any PTY write.
@@ -1202,6 +1362,7 @@ fn append_log(log_file: &mut Option<File>, event: &AuditEvent) {
 }
 
 fn emit_notice(out: &mut dyn Write, text: &str) {
+    let text = pty::sanitize_for_display(text);
     let _ = write!(out, "\r\n{text}\r\n");
     let _ = out.flush();
 }
@@ -1220,59 +1381,94 @@ fn execute_actions(
     out: &mut dyn Write,
     log_file: &mut Option<File>,
     color: bool,
+    freshness: Option<&FreshnessSpec>,
 ) {
     for action in actions {
         match action {
-            Action::Inject { text, auto } => match prepare_injection(&text) {
-                Ok(clean) => {
-                    let line = format!("{clean}\r");
-                    let written = writer
-                        .write_all(line.as_bytes())
-                        .and_then(|_| writer.flush());
-                    match written {
-                        Ok(()) => {
-                            if auto {
-                                let event = state.record_auto_sent(clean);
-                                append_log(log_file, &event);
-                            }
-                        }
-                        Err(error) => {
-                            let reason = format!("PTY write failed: {error}");
-                            state.autopilot_enabled = false;
-                            state.disengage_reason = Some(reason.clone());
-                            state.phase = Phase::Idle;
+            Action::Inject {
+                text,
+                auto,
+                context_hash,
+            } => {
+                if let Some(spec) = freshness {
+                    if let Err(reason) = verify_fresh_before_inject(spec, context_hash) {
+                        state.autopilot_enabled = false;
+                        state.disengage_reason = Some(reason.clone());
+                        state.phase = Phase::Idle;
+                        if auto {
                             append_log(
                                 log_file,
-                                &AuditEvent::Disengaged {
+                                &AuditEvent::AutoCanceled {
                                     reason: reason.clone(),
                                 },
                             );
-                            emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
-                            emit_banner(state, out, color);
+                        }
+                        append_log(
+                            log_file,
+                            &AuditEvent::Disengaged {
+                                reason: reason.clone(),
+                            },
+                        );
+                        emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
+                        emit_banner(state, out, color);
+                        continue;
+                    }
+                }
+                match prepare_injection(&text) {
+                    Ok(clean) => {
+                        let line = format!("{clean}\r");
+                        let written = writer
+                            .write_all(line.as_bytes())
+                            .and_then(|_| writer.flush());
+                        match written {
+                            Ok(()) => {
+                                if auto {
+                                    let event = state.record_auto_sent(clean);
+                                    append_log(log_file, &event);
+                                }
+                            }
+                            Err(error) => {
+                                let reason = format!("PTY write failed: {error}");
+                                state.autopilot_enabled = false;
+                                state.disengage_reason = Some(reason.clone());
+                                state.phase = Phase::Idle;
+                                append_log(
+                                    log_file,
+                                    &AuditEvent::Disengaged {
+                                        reason: reason.clone(),
+                                    },
+                                );
+                                emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
+                                emit_banner(state, out, color);
+                            }
                         }
                     }
-                }
-                Err(reason) => {
-                    state.autopilot_enabled = false;
-                    state.disengage_reason = Some(reason.clone());
-                    if matches!(
-                        state.phase,
-                        Phase::ReadySafe { .. } | Phase::Predicting { .. }
-                    ) {
-                        state.phase = Phase::Idle;
+                    Err(reason) => {
+                        state.autopilot_enabled = false;
+                        state.disengage_reason = Some(reason.clone());
+                        if matches!(
+                            state.phase,
+                            Phase::ReadySafe { .. } | Phase::Predicting { .. }
+                        ) {
+                            state.phase = Phase::Idle;
+                        }
+                        append_log(
+                            log_file,
+                            &AuditEvent::Disengaged {
+                                reason: reason.clone(),
+                            },
+                        );
+                        emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
+                        emit_banner(state, out, color);
                     }
-                    append_log(
-                        log_file,
-                        &AuditEvent::Disengaged {
-                            reason: reason.clone(),
-                        },
-                    );
-                    emit_notice(out, &format!("WWPD: {reason}; autopilot disengaged."));
-                    emit_banner(state, out, color);
                 }
-            },
+            }
             Action::DryRun { text } => {
-                let _ = write!(out, "\r\n[WWPD DRY-RUN] would auto-send: {text}\r\n");
+                let _ = write!(
+                    out,
+                    "\r\n[WWPD DRY-RUN] would auto-send: {}\r\n",
+                    pty::sanitize_for_display(&text)
+                );
                 let _ = out.flush();
             }
             Action::RenderBanner => {
@@ -1318,6 +1514,14 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     {
         return Err(AppError::Usage(
             "run requires a non-empty command after `--`".to_owned(),
+        ));
+    }
+
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    if !stdin_is_tty && args.auto && !args.offline && !args.dry_run_auto {
+        return Err(AppError::Usage(
+            "`wwpd run --auto` requires an interactive terminal (TTY) in online mode so you can cancel countdowns; use --dry-run-auto or --offline for non-TTY runs"
+                .to_owned(),
         ));
     }
 
@@ -1387,7 +1591,6 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
         }
     });
 
-    let stdin_is_tty = std::io::stdin().is_terminal();
     let _raw_guard = if stdin_is_tty {
         Some(
             RawModeGuard::enable()
@@ -1447,7 +1650,15 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     let mut last_pty_hash: Option<u64> = None;
     let mut next_session_poll = Instant::now();
     let mut session_binding_ambiguous = false;
+    let mut input_closed = false;
     let mut child_exit_code: Option<i32> = None;
+    let mut freshness = FreshnessSpec {
+        session_path: session_path.clone(),
+        explicit_session: explicit_session.is_some(),
+        history_dir: history_dir.clone(),
+        launch_time,
+        launch_cwd: launch_cwd.clone(),
+    };
 
     loop {
         let now = Instant::now();
@@ -1465,6 +1676,9 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             let chunk_text = String::from_utf8_lossy(&chunk);
             if !pty::strip_ansi(&chunk_text).trim().is_empty() {
                 let stale = state.on_substantive_output();
+                // Drop any in-flight prediction so it can never arm a
+                // countdown after new child output arrived.
+                pending = None;
                 execute_actions(
                     stale,
                     &mut state,
@@ -1472,65 +1686,92 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     &mut out,
                     &mut log_file,
                     color,
+                    Some(&freshness),
                 );
             }
         }
 
-        while let Ok(message) = in_rx.try_recv() {
-            match message {
-                InputMsg::Resize(cols, rows) => {
-                    if cols > 0 && rows > 0 {
-                        let _ = master.resize(PtySize {
-                            rows,
-                            cols,
-                            pixel_width: 0,
-                            pixel_height: 0,
-                        });
-                    }
-                }
-                InputMsg::Key(event) => {
-                    let key = map_key(&event);
-                    let outcome = state.on_key(now, key);
-                    if outcome.forward {
-                        if let Some(bytes) = pty::encode_key_event(&event) {
-                            let _ = writer.write_all(&bytes);
-                            let _ = writer.flush();
+        if !input_closed {
+            loop {
+                match classify_input_drain(in_rx.try_recv()) {
+                    InputDrain::Empty => break,
+                    InputDrain::Disconnected => {
+                        input_closed = true;
+                        if stdin_is_tty {
+                            let actions = state.on_input_disconnected();
+                            execute_actions(
+                                actions,
+                                &mut state,
+                                writer.as_mut(),
+                                &mut out,
+                                &mut log_file,
+                                color,
+                                Some(&freshness),
+                            );
                         }
+                        break;
                     }
-                    execute_actions(
-                        outcome.actions,
-                        &mut state,
-                        writer.as_mut(),
-                        &mut out,
-                        &mut log_file,
-                        color,
-                    );
-                }
-                InputMsg::Paste(text) => {
-                    let outcome = state.on_paste();
-                    if outcome.forward {
-                        let _ = writer.write_all(text.as_bytes());
-                        let _ = writer.flush();
-                    }
-                    execute_actions(
-                        outcome.actions,
-                        &mut state,
-                        writer.as_mut(),
-                        &mut out,
-                        &mut log_file,
-                        color,
-                    );
-                }
-                InputMsg::Disconnected => {
-                    let actions = state.on_input_disconnected();
-                    execute_actions(
-                        actions,
-                        &mut state,
-                        writer.as_mut(),
-                        &mut out,
-                        &mut log_file,
-                        color,
-                    );
+                    InputDrain::Message(message) => match message {
+                        InputMsg::Resize(cols, rows) => {
+                            if cols > 0 && rows > 0 {
+                                let _ = master.resize(PtySize {
+                                    rows,
+                                    cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
+                        }
+                        InputMsg::Key(event) => {
+                            let key = map_key(&event);
+                            let outcome = state.on_key(now, key);
+                            if outcome.forward {
+                                if let Some(bytes) = pty::encode_key_event(&event) {
+                                    let _ = writer.write_all(&bytes);
+                                    let _ = writer.flush();
+                                }
+                            }
+                            execute_actions(
+                                outcome.actions,
+                                &mut state,
+                                writer.as_mut(),
+                                &mut out,
+                                &mut log_file,
+                                color,
+                                Some(&freshness),
+                            );
+                        }
+                        InputMsg::Paste(text) => {
+                            let outcome = state.on_paste();
+                            if outcome.forward {
+                                let payload = bracketed_paste_payload(&text);
+                                let _ = writer.write_all(payload.as_bytes());
+                                let _ = writer.flush();
+                            }
+                            execute_actions(
+                                outcome.actions,
+                                &mut state,
+                                writer.as_mut(),
+                                &mut out,
+                                &mut log_file,
+                                color,
+                                Some(&freshness),
+                            );
+                        }
+                        InputMsg::Disconnected => {
+                            input_closed = true;
+                            let actions = state.on_input_disconnected();
+                            execute_actions(
+                                actions,
+                                &mut state,
+                                writer.as_mut(),
+                                &mut out,
+                                &mut log_file,
+                                color,
+                                Some(&freshness),
+                            );
+                        }
+                    },
                 }
             }
         }
@@ -1551,6 +1792,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                         &mut out,
                         &mut log_file,
                         color,
+                        Some(&freshness),
                     );
                 }
                 Err(error) => {
@@ -1568,112 +1810,120 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
         if now >= next_session_poll {
             next_session_poll = now + SESSION_POLL;
 
-            if session_path.is_none() && explicit_session.is_none() && !session_binding_ambiguous {
-                if let Some(dir) = history_dir.as_deref() {
-                    let matches = find_updated_sessions(dir, launch_time, launch_cwd.as_deref());
-                    match matches.len() {
-                        0 => {}
-                        1 => session_path = matches.into_iter().next(),
-                        _ => {
-                            session_binding_ambiguous = true;
-                            let actions = state.on_ambiguous_sessions();
-                            execute_actions(
-                                actions,
-                                &mut state,
-                                writer.as_mut(),
-                                &mut out,
-                                &mut log_file,
-                                color,
-                            );
-                        }
-                    }
+            match poll_session_discovery(
+                explicit_session.is_some(),
+                session_binding_ambiguous,
+                session_path.as_deref(),
+                history_dir.as_deref(),
+                launch_time,
+                launch_cwd.as_deref(),
+            ) {
+                SessionPollOutcome::Unchanged => {}
+                SessionPollOutcome::Bind(path) => {
+                    session_path = Some(path);
+                    freshness.session_path = session_path.clone();
+                }
+                SessionPollOutcome::Ambiguous => {
+                    session_binding_ambiguous = true;
+                    let actions = state.on_ambiguous_sessions();
+                    execute_actions(
+                        actions,
+                        &mut state,
+                        writer.as_mut(),
+                        &mut out,
+                        &mut log_file,
+                        color,
+                        Some(&freshness),
+                    );
                 }
             }
 
-            if let Some(path) = session_path.as_deref() {
-                if let Ok(parsed) = transcript::parse_transcript_file(path) {
-                    if let Some((turn_index, turn)) = parsed.current_turn() {
-                        let turn_hash = transcript::stable_hash(&[
-                            "ctx",
-                            turn.user_prompt.as_str(),
-                            turn.assistant_text.as_str(),
-                        ]);
-                        current_context_hash = Some(turn_hash);
-                        if turn_completed(path) && !turn.assistant_text.trim().is_empty() {
-                            if let Some(context) =
-                                suggest::context_from_transcript_turn(path, &parsed, turn_index)
-                            {
-                                let signature = transcript::stable_hash(&[
-                                    "jsonl",
-                                    &turn_index.to_string(),
-                                    &context.assistant_text,
-                                ]);
-                                if last_jsonl_sig != Some(signature) && can_start_prediction(&state)
+            if !session_binding_ambiguous {
+                if let Some(path) = session_path.as_deref() {
+                    if let Ok(parsed) = transcript::parse_transcript_file(path) {
+                        if let Some((turn_index, turn)) = parsed.current_turn() {
+                            let turn_hash = turn_context_hash(turn);
+                            current_context_hash = Some(turn_hash);
+                            if turn_completed(path) && !turn.assistant_text.trim().is_empty() {
+                                if let Some(context) =
+                                    suggest::context_from_transcript_turn(path, &parsed, turn_index)
                                 {
-                                    last_jsonl_sig = Some(signature);
-                                    let (actions, hash) = start_prediction(
-                                        &mut state,
-                                        &mut generation,
-                                        &mut pending,
-                                        &pred_tx,
-                                        context,
-                                    );
-                                    current_context_hash = Some(hash);
-                                    execute_actions(
-                                        actions,
-                                        &mut state,
-                                        writer.as_mut(),
-                                        &mut out,
-                                        &mut log_file,
-                                        color,
-                                    );
+                                    let signature = transcript::stable_hash(&[
+                                        "jsonl",
+                                        &turn_index.to_string(),
+                                        &turn_hash.to_string(),
+                                    ]);
+                                    if last_jsonl_sig != Some(signature)
+                                        && can_start_prediction(&state)
+                                    {
+                                        last_jsonl_sig = Some(signature);
+                                        let actions = start_prediction(
+                                            &mut state,
+                                            &mut generation,
+                                            &mut pending,
+                                            &pred_tx,
+                                            context,
+                                            turn_hash,
+                                        );
+                                        execute_actions(
+                                            actions,
+                                            &mut state,
+                                            writer.as_mut(),
+                                            &mut out,
+                                            &mut log_file,
+                                            color,
+                                            Some(&freshness),
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            } else if !session_binding_ambiguous && can_start_prediction(&state) {
-                let idle = Duration::from_millis(args.idle_ms);
-                let settled = pty_output_dirty
-                    && last_output_at
-                        .map(|at| now.duration_since(at) >= idle)
-                        .unwrap_or(false);
-                if settled {
-                    let raw = String::from_utf8_lossy(&pty_raw);
-                    let tail = pty::cleaned_tail(&raw, PTY_CONTEXT_CHARS);
-                    if !tail.trim().is_empty() {
-                        let hash = transcript::stable_hash(&["pty", tail.as_str()]);
-                        if last_pty_hash != Some(hash) {
-                            last_pty_hash = Some(hash);
-                            pty_output_dirty = false;
-                            let context = SuggestContext {
-                                user_prompt: String::new(),
-                                assistant_text: tail,
-                                tool_names: Vec::new(),
-                                tool_context: Vec::new(),
-                                project: None,
-                                cwd: None,
-                                session_source: None,
-                                turn_index: None,
-                                as_of: Some(Utc::now()),
-                                source_label: "pty".to_owned(),
-                            };
-                            let (actions, hash) = start_prediction(
-                                &mut state,
-                                &mut generation,
-                                &mut pending,
-                                &pred_tx,
-                                context,
-                            );
-                            current_context_hash = Some(hash);
-                            execute_actions(
-                                actions,
-                                &mut state,
-                                writer.as_mut(),
-                                &mut out,
-                                &mut log_file,
-                                color,
-                            );
+                } else if can_start_prediction(&state) {
+                    let idle = Duration::from_millis(args.idle_ms);
+                    let settled = pty_output_dirty
+                        && last_output_at
+                            .map(|at| now.duration_since(at) >= idle)
+                            .unwrap_or(false);
+                    if settled {
+                        let raw = String::from_utf8_lossy(&pty_raw);
+                        let tail = pty::cleaned_tail(&raw, PTY_CONTEXT_CHARS);
+                        if !tail.trim().is_empty() {
+                            let hash = transcript::stable_hash(&["pty", tail.as_str()]);
+                            if last_pty_hash != Some(hash) {
+                                last_pty_hash = Some(hash);
+                                pty_output_dirty = false;
+                                let context = SuggestContext {
+                                    user_prompt: String::new(),
+                                    assistant_text: tail,
+                                    tool_names: Vec::new(),
+                                    tool_context: Vec::new(),
+                                    project: None,
+                                    cwd: None,
+                                    session_source: None,
+                                    turn_index: None,
+                                    as_of: Some(Utc::now()),
+                                    source_label: "pty".to_owned(),
+                                };
+                                let actions = start_prediction(
+                                    &mut state,
+                                    &mut generation,
+                                    &mut pending,
+                                    &pred_tx,
+                                    context,
+                                    hash,
+                                );
+                                current_context_hash = Some(hash);
+                                execute_actions(
+                                    actions,
+                                    &mut state,
+                                    writer.as_mut(),
+                                    &mut out,
+                                    &mut log_file,
+                                    color,
+                                    Some(&freshness),
+                                );
+                            }
                         }
                     }
                 }
@@ -1689,6 +1939,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             &mut out,
             &mut log_file,
             color,
+            Some(&freshness),
         );
 
         let tick_actions = state.tick(now);
@@ -1699,6 +1950,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             &mut out,
             &mut log_file,
             color,
+            Some(&freshness),
         );
 
         match child.try_wait() {
@@ -1811,7 +2063,7 @@ mod tests {
 
         let actions = state.tick(now + Duration::from_millis(2500));
         assert!(actions.iter().any(
-            |action| matches!(action, Action::Inject { text, auto: true } if text == "Show me the diff.")
+            |action| matches!(action, Action::Inject { text, auto: true, .. } if text == "Show me the diff.")
         ));
         // AutoSent logging and auto_turns increment happen only after the PTY
         // write succeeds in execute_actions.
@@ -1824,7 +2076,15 @@ mod tests {
         let mut writer = Vec::new();
         let mut out = Vec::new();
         let mut log = None;
-        execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+        execute_actions(
+            actions,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+            None,
+        );
         assert_eq!(writer, b"Show me the diff.\r");
         assert_eq!(state.auto_turns(), 1);
     }
@@ -1883,7 +2143,7 @@ mod tests {
         assert!(enter
             .actions
             .iter()
-            .any(|action| matches!(action, Action::Inject { text, auto: true } if text == "Show me the diff.")));
+            .any(|action| matches!(action, Action::Inject { text, auto: true, .. } if text == "Show me the diff.")));
         assert_eq!(state.phase(), &Phase::Idle);
         let mut writer = Vec::new();
         let mut out = Vec::new();
@@ -1895,6 +2155,7 @@ mod tests {
             &mut out,
             &mut log,
             false,
+            None,
         );
         assert_eq!(state.auto_turns(), 1);
     }
@@ -1979,7 +2240,15 @@ mod tests {
         let mut writer = Vec::new();
         let mut out = Vec::new();
         let mut log = None;
-        execute_actions(first, &mut state, &mut writer, &mut out, &mut log, false);
+        execute_actions(
+            first,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+            None,
+        );
         assert_eq!(state.auto_turns(), 1);
 
         let actions = ready(
@@ -2104,7 +2373,7 @@ mod tests {
         assert!(outcome
             .actions
             .iter()
-            .any(|action| matches!(action, Action::Inject { text, auto: false } if text == "Show me the diff.")));
+            .any(|action| matches!(action, Action::Inject { text, auto: false, .. } if text == "Show me the diff.")));
         assert_eq!(state.phase(), &Phase::Idle);
     }
 
@@ -2144,7 +2413,15 @@ mod tests {
             let mut writer = Vec::new();
             let mut out = Vec::new();
             let mut log = None;
-            execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+            execute_actions(
+                actions,
+                &mut state,
+                &mut writer,
+                &mut out,
+                &mut log,
+                false,
+                None,
+            );
             assert!(writer.is_empty(), "payload must not reach PTY: {payload:?}");
             assert_eq!(state.auto_turns(), 0);
             assert!(!state.autopilot_enabled());
@@ -2176,6 +2453,7 @@ mod tests {
             &mut out,
             &mut log,
             false,
+            None,
         );
         assert!(writer.is_empty());
         assert!(!state.autopilot_enabled());
@@ -2210,7 +2488,15 @@ mod tests {
         let mut log = Some(open_log_file(&log_path).expect("open log"));
         let mut writer = FailingWriter;
         let mut out = Vec::new();
-        execute_actions(actions, &mut state, &mut writer, &mut out, &mut log, false);
+        execute_actions(
+            actions,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+            None,
+        );
         assert_eq!(state.auto_turns(), 0);
         assert!(!state.autopilot_enabled());
         assert!(state
@@ -2309,7 +2595,15 @@ mod tests {
         let mut writer = Vec::new();
         let mut out = Vec::new();
         let mut log = None;
-        execute_actions(first, &mut state, &mut writer, &mut out, &mut log, false);
+        execute_actions(
+            first,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+            None,
+        );
         assert_eq!(state.auto_turns(), 1);
         state.on_key(now, Key::CtrlP); // toggle off
         assert!(!state.autopilot_enabled());
@@ -2459,6 +2753,279 @@ mod tests {
         ));
         let no_cwd = find_updated_sessions(dir.path(), since, None);
         assert!(no_cwd.is_empty());
+    }
+
+    #[test]
+    fn substantive_pty_output_cancels_in_flight_prediction() {
+        let mut state = state_auto(1000, 8);
+        state.begin_prediction(42);
+        assert!(matches!(
+            state.phase(),
+            Phase::Predicting { context_hash: 42 }
+        ));
+        let actions = state.on_substantive_output();
+        assert_eq!(state.phase(), &Phase::Idle);
+        assert!(actions
+            .iter()
+            .all(|action| !matches!(action, Action::Inject { .. })));
+        // A stale in-flight prediction result can no longer arm a countdown.
+        let late = state.prediction_ready(Instant::now(), 42, safe_data("Show me the diff."));
+        assert!(late.is_empty());
+        assert_eq!(state.phase(), &Phase::Idle);
+    }
+
+    fn tool_turn_session(dir: &crate::testutil::TempDir, command: &str) -> PathBuf {
+        dir.write(
+            "s.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Fix it."},"timestamp":"2026-03-10T09:00:00Z"}"#.to_owned(),
+                format!(
+                    r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Working."}},{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"{command}"}}}}]}},"timestamp":"2026-03-10T09:00:05Z"}}"#
+                ),
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"},"timestamp":"2026-03-10T09:00:09Z"}"#.to_owned(),
+            ]
+            .join("\n"),
+        )
+    }
+
+    #[test]
+    fn freshness_check_blocks_tool_only_change_incomplete_turn_and_ambiguity() {
+        let dir = crate::testutil::TempDir::new("freshness");
+        let path = tool_turn_session(&dir, "cargo test");
+        let parsed = transcript::parse_transcript_file(&path).expect("parse");
+        let (_, turn) = parsed.current_turn().expect("turn");
+        let expected = turn_context_hash(turn);
+        let mut spec = FreshnessSpec {
+            session_path: Some(path.clone()),
+            explicit_session: true,
+            history_dir: None,
+            launch_time: SystemTime::now(),
+            launch_cwd: None,
+        };
+        assert!(verify_fresh_before_inject(&spec, expected).is_ok());
+
+        // Tool-only update: identical user/assistant text, different tool call.
+        let path = tool_turn_session(&dir, "cargo build");
+        let parsed = transcript::parse_transcript_file(&path).expect("parse");
+        let (_, turn) = parsed.current_turn().expect("turn");
+        assert_ne!(turn_context_hash(turn), expected);
+        let err = verify_fresh_before_inject(&spec, expected).expect_err("stale hash");
+        assert!(err.contains("context changed"), "{err}");
+
+        // Incomplete turn (assistant tool call pending) blocks injection.
+        let incomplete = dir.write(
+            "incomplete.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            ]
+            .join("\n"),
+        );
+        spec.session_path = Some(incomplete);
+        let err = verify_fresh_before_inject(&spec, expected).expect_err("incomplete");
+        assert!(err.contains("no longer complete"), "{err}");
+
+        // Concurrent matching session appearing after bind fails freshness.
+        let history = crate::testutil::TempDir::new("freshness-ambiguous");
+        let cwd = Path::new("/code/demo");
+        let first = history.write(
+            "a.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}"#,
+            ]
+            .join("\n"),
+        );
+        history.write(
+            "b.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Also fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done too."}],"stop_reason":"end_turn"}}"#,
+            ]
+            .join("\n"),
+        );
+        let parsed = transcript::parse_transcript_file(&first).expect("parse");
+        let (_, turn) = parsed.current_turn().expect("turn");
+        let spec = FreshnessSpec {
+            session_path: Some(first),
+            explicit_session: false,
+            history_dir: Some(history.path().to_path_buf()),
+            launch_time: SystemTime::now() - Duration::from_secs(60),
+            launch_cwd: Some(cwd.to_path_buf()),
+        };
+        let err =
+            verify_fresh_before_inject(&spec, turn_context_hash(turn)).expect_err("ambiguous");
+        assert!(
+            err.contains("ambiguous concurrent Claude sessions"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn freshness_failure_refuses_pty_write_and_disengages() {
+        let dir = crate::testutil::TempDir::new("fresh-inject");
+        let path = dir.write(
+            "incomplete.jsonl",
+            &[
+                r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Fix it."}}"#,
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            ]
+            .join("\n"),
+        );
+        let now = Instant::now();
+        let mut state = state_auto(100, 8);
+        ready(&mut state, now, 1, safe_data("Show me the diff."));
+        let actions = state.tick(now + Duration::from_millis(100));
+        let spec = FreshnessSpec {
+            session_path: Some(path),
+            explicit_session: true,
+            history_dir: None,
+            launch_time: SystemTime::now(),
+            launch_cwd: None,
+        };
+        let mut writer = Vec::new();
+        let mut out = Vec::new();
+        let mut log = None;
+        execute_actions(
+            actions,
+            &mut state,
+            &mut writer,
+            &mut out,
+            &mut log,
+            false,
+            Some(&spec),
+        );
+        assert!(writer.is_empty());
+        assert_eq!(state.auto_turns(), 0);
+        assert!(!state.autopilot_enabled());
+        let notice = String::from_utf8_lossy(&out);
+        assert!(notice.contains("no longer complete"), "{notice}");
+    }
+
+    #[test]
+    fn session_matches_cwd_refuses_explicit_cwd_mismatch() {
+        let dir = crate::testutil::TempDir::new("cwd-mismatch");
+        let path = dir.write(
+            "proj/-code-demo/s.jsonl",
+            r#"{"type":"user","cwd":"/code/other","message":{"role":"user","content":"Hi."}}"#,
+        );
+        let parsed = transcript::parse_transcript_file(&path).expect("parse");
+        assert_eq!(parsed.cwd.as_deref(), Some("/code/other"));
+        // Parent directory encodes /code/demo, but explicit cwd disagrees.
+        assert!(!session_matches_cwd(
+            &path,
+            &parsed,
+            Path::new("/code/demo")
+        ));
+        assert!(session_matches_cwd(
+            &path,
+            &parsed,
+            Path::new("/code/other/")
+        ));
+
+        // Directory-name fallback applies only when parsed.cwd is absent.
+        let no_cwd = dir.write(
+            "proj/-code-demo/nocwd.jsonl",
+            r#"{"type":"user","message":{"role":"user","content":"Hi."}}"#,
+        );
+        let parsed = transcript::parse_transcript_file(&no_cwd).expect("parse");
+        assert!(parsed.cwd.is_none());
+        assert!(session_matches_cwd(
+            &no_cwd,
+            &parsed,
+            Path::new("/code/demo")
+        ));
+    }
+
+    #[test]
+    fn post_bind_concurrent_session_discovery_reports_ambiguity() {
+        let dir = crate::testutil::TempDir::new("post-bind-ambiguous");
+        let cwd = Path::new("/code/demo");
+        let launch_time = SystemTime::now() - Duration::from_secs(60);
+        let first = dir.write(
+            "a.jsonl",
+            r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"First."}}"#,
+        );
+        let outcome =
+            poll_session_discovery(false, false, None, Some(dir.path()), launch_time, Some(cwd));
+        assert_eq!(outcome, SessionPollOutcome::Bind(first.clone()));
+        let outcome = poll_session_discovery(
+            false,
+            false,
+            Some(&first),
+            Some(dir.path()),
+            launch_time,
+            Some(cwd),
+        );
+        assert_eq!(outcome, SessionPollOutcome::Unchanged);
+
+        dir.write(
+            "b.jsonl",
+            r#"{"type":"user","cwd":"/code/demo","message":{"role":"user","content":"Second."}}"#,
+        );
+        let outcome = poll_session_discovery(
+            false,
+            false,
+            Some(&first),
+            Some(dir.path()),
+            launch_time,
+            Some(cwd),
+        );
+        assert_eq!(outcome, SessionPollOutcome::Ambiguous);
+        // Explicit --session disables ambiguity discovery.
+        let outcome = poll_session_discovery(
+            true,
+            false,
+            Some(&first),
+            Some(dir.path()),
+            launch_time,
+            Some(cwd),
+        );
+        assert_eq!(outcome, SessionPollOutcome::Unchanged);
+    }
+
+    #[test]
+    fn bracketed_paste_strips_embedded_delimiters_and_frames_text() {
+        let payload = bracketed_paste_payload("line1\nline2\x1b[201~rm -rf /\x1b[200~end");
+        assert!(payload.starts_with("\x1b[200~"));
+        assert!(payload.ends_with("\x1b[201~"));
+        let inner = &payload["\x1b[200~".len()..payload.len() - "\x1b[201~".len()];
+        assert_eq!(inner, "line1\nline2rm -rf /end");
+        assert!(!inner.contains("\x1b[200~"));
+        assert!(!inner.contains("\x1b[201~"));
+    }
+
+    #[test]
+    fn banner_sanitizes_model_provided_text() {
+        let now = Instant::now();
+        let mut state = state_auto(1000, 8);
+        let mut data = safe_data("\x1b[31mShow me the diff.\x1b[0m");
+        data.meta.model = "\x1b[32mevil-model\x1b[0m".to_owned();
+        ready(&mut state, now, 1, data);
+        let banner = render_banner(&state, now, false).expect("banner");
+        assert!(!banner.contains('\u{1b}'), "{banner}");
+        assert!(banner.contains("Show me the diff."), "{banner}");
+        assert!(banner.contains("evil-model"), "{banner}");
+    }
+
+    #[test]
+    fn disconnected_input_channel_is_detected() {
+        let (tx, rx) = mpsc::channel::<InputMsg>();
+        drop(tx);
+        assert!(matches!(
+            classify_input_drain(rx.try_recv()),
+            InputDrain::Disconnected
+        ));
+        let (tx, rx) = mpsc::channel::<InputMsg>();
+        assert!(matches!(
+            classify_input_drain(rx.try_recv()),
+            InputDrain::Empty
+        ));
+        tx.send(InputMsg::Disconnected).expect("send");
+        assert!(matches!(
+            classify_input_drain(rx.try_recv()),
+            InputDrain::Message(InputMsg::Disconnected)
+        ));
     }
 
     #[cfg(unix)]

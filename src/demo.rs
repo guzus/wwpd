@@ -157,7 +157,8 @@ fn intent_badge(intent: Intent, color: bool) -> String {
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::pty::sanitize_for_display(text);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
@@ -225,17 +226,18 @@ pub struct DemoReport {
 }
 
 fn print_prediction(output: &SuggestOutput, color: bool, out: &mut String) {
+    let clean = crate::pty::sanitize_for_display;
     let _ = writeln!(
         out,
         "  gate: {}  model: {} · latency: {} ms",
         gate_badge(output.gate.status, color),
-        output.model,
+        clean(&output.model),
         output.latency_ms
     );
     // HOLD reasons are printed once inside the disengage block below.
     if output.gate.status == GateStatus::Safe {
         for reason in &output.gate.reasons {
-            let _ = writeln!(out, "    - {reason}");
+            let _ = writeln!(out, "    - {}", clean(reason));
         }
     }
     for (index, suggestion) in output.suggestions.iter().enumerate() {
@@ -250,13 +252,14 @@ fn print_prediction(output: &SuggestOutput, color: bool, out: &mut String) {
             out,
             "  {}. {intent} {confidence}{risky}  {}",
             index + 1,
-            suggestion.text
+            clean(&suggestion.text)
         );
-        let _ = writeln!(out, "     why: {}", suggestion.rationale);
+        let _ = writeln!(out, "     why: {}", clean(&suggestion.rationale));
     }
 }
 
 fn print_compare(compare: &[PersonaComparison], color: bool, out: &mut String) {
+    let clean = crate::pty::sanitize_for_display;
     let _ = writeln!(out, "  compare personas:");
     for item in compare {
         let top = item
@@ -267,11 +270,11 @@ fn print_compare(compare: &[PersonaComparison], color: bool, out: &mut String) {
         let _ = writeln!(
             out,
             "    {:<6} {}  {:<28} {}ms · {}",
-            item.persona,
+            clean(&item.persona),
             gate_badge(item.gate.status, color),
             truncate_preview(top, 28),
             item.latency_ms,
-            item.model
+            clean(&item.model)
         );
     }
 }
@@ -402,7 +405,7 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         };
         crate::output::writeln_stdout(&format!(
             "{title} · persona: {} · mode: {mode} · autopilot: {} · countdown: {}ms",
-            args.persona,
+            crate::pty::sanitize_for_display(&args.persona),
             if auto_enabled { "ON" } else { "OFF" },
             args.delay_ms
         ))?;
@@ -500,7 +503,10 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                     crate::output::writeln_stdout(&format!("    hazards: {categories}"))?;
                 }
                 for reason in &output.gate.reasons {
-                    crate::output::writeln_stdout(&format!("    - {reason}"))?;
+                    crate::output::writeln_stdout(&format!(
+                        "    - {}",
+                        crate::pty::sanitize_for_display(reason)
+                    ))?;
                 }
                 crate::output::writeln_stdout("    ✖ no prompt sent — human takeover required")?;
             }
@@ -522,9 +528,10 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                             .map(|suggestion| suggestion.text.as_str())
                             .unwrap_or("");
                         crate::output::writeln_stdout(&format!(
-                            "  {} ({}ms countdown) -> \"{top}\"",
+                            "  {} ({}ms countdown) -> \"{}\"",
                             paint("✔ AUTO-SENT", "\x1b[32;1m", color),
-                            args.delay_ms
+                            args.delay_ms,
+                            crate::pty::sanitize_for_display(top)
                         ))?;
                     }
                 }
@@ -546,7 +553,10 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
                             .map(|suggestion| suggestion.text.as_str())
                             .unwrap_or("");
                         action = "manual_sent".to_owned();
-                        crate::output::writeln_stdout(&format!("  ✔ MANUAL SENT -> \"{top}\""))?;
+                        crate::output::writeln_stdout(&format!(
+                            "  ✔ MANUAL SENT -> \"{}\"",
+                            crate::pty::sanitize_for_display(top)
+                        ))?;
                     }
                     None => {
                         action = "skipped".to_owned();
@@ -675,7 +685,12 @@ pub fn run_demo(args: &DemoArgs) -> Result<(), AppError> {
         let models = if report.resolved_models.is_empty() {
             "(none)".to_owned()
         } else {
-            report.resolved_models.join(", ")
+            report
+                .resolved_models
+                .iter()
+                .map(|model| crate::pty::sanitize_for_display(model))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let _ = writeln!(
             summary,

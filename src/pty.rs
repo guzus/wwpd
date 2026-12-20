@@ -255,6 +255,25 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Sanitize untrusted text (such as model-provided suggestions, rationales,
+/// model names, and gate reasons) before printing it to the terminal.
+///
+/// Strips ANSI escape sequences, replaces `\r`/`\n`/`\t` with spaces, and
+/// removes C0/C1 control characters plus invisible/bidi format characters.
+pub fn sanitize_for_display(text: &str) -> String {
+    let stripped = strip_ansi(text);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            ch if ch.is_control() => {}
+            ch if crate::safety::is_invisible_format_char(ch) => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 /// ANSI-stripped trailing slice of PTY output suitable as assistant context.
 pub fn cleaned_tail(raw: &str, max_chars: usize) -> String {
     let cleaned = strip_ansi(raw);
@@ -286,6 +305,21 @@ mod tests {
         assert_eq!(strip_ansi("bell\x07 ok"), "bell ok");
         assert_eq!(strip_ansi("\x1b(Btext"), "text");
         assert_eq!(strip_ansi("keep\ttabs\nlines"), "keep\ttabs\nlines");
+    }
+
+    #[test]
+    fn sanitize_for_display_strips_ansi_controls_and_invisible_chars() {
+        let dirty = "\x1b[31;1mDeploy\x1b[0m to\nprod\tnow\r\u{200B}\u{202E}\u{0007}";
+        let clean = sanitize_for_display(dirty);
+        assert!(!clean.contains('\u{1b}'));
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\t'));
+        assert!(!clean.contains('\u{200B}'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\u{0007}'));
+        assert_eq!(clean, "Deploy to prod now ");
+        assert_eq!(sanitize_for_display("plain text"), "plain text");
     }
 
     #[test]

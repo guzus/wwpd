@@ -4,16 +4,18 @@
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use crossterm::style::Stylize;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cli::SuggestArgs;
 use crate::client::{
-    extract_json_value, CompletionRequest, HttpPredictor, TokenUsage, DEFAULT_MAX_TOKENS,
+    extract_json_text, CompletionRequest, HttpPredictor, TokenUsage, DEFAULT_MAX_TOKENS,
 };
 use crate::config::{self, ApiKey};
 use crate::error::AppError;
@@ -1073,12 +1075,16 @@ pub fn parse_suggestions(raw: &str) -> Result<Vec<Suggestion>, AppError> {
 /// Parse suggestions while preserving the aggregate model risk flag.
 ///
 /// INVARIANT: `any_model_risky` aggregates across EVERY raw item before any
-/// deduplication or truncation, and fails closed (`true`) when `risky` is
-/// missing or not a JSON boolean. A later duplicate or a fourth item can
+/// deduplication or truncation, fails closed (`true`) when `risky` is missing
+/// or not a JSON boolean, and also scans the raw JSON text before `serde_json`
+/// collapses duplicate object keys. A later duplicate or a fourth item can
 /// therefore never drop a risk flag before gating.
 pub fn parse_suggestions_detailed(raw: &str) -> Result<ParsedSuggestions, AppError> {
-    let value = extract_json_value(raw)
+    let json_text = extract_json_text(raw)
         .ok_or_else(|| AppError::Predict("model output did not contain valid JSON".to_owned()))?;
+    let value: Value = serde_json::from_str(&json_text)
+        .map_err(|_| AppError::Predict("model output did not contain valid JSON".to_owned()))?;
+    let raw_risky = raw_json_risky_scan(&json_text);
 
     let items = match &value {
         Value::Array(items) => items.as_slice(),
@@ -1100,15 +1106,16 @@ pub fn parse_suggestions_detailed(raw: &str) -> Result<ParsedSuggestions, AppErr
     };
 
     // Fail-closed aggregate over every raw item BEFORE dedup/truncation.
-    let any_model_risky = items.iter().any(|item| match item.as_object() {
-        Some(object) => match object.get("risky") {
-            Some(Value::Bool(flag)) => *flag,
-            // Missing or non-boolean `risky` fails closed.
-            _ => true,
-        },
-        // A non-object item is malformed output: fail closed.
-        None => true,
-    });
+    let any_model_risky = raw_risky
+        || items.iter().any(|item| match item.as_object() {
+            Some(object) => match object.get("risky") {
+                Some(Value::Bool(flag)) => *flag,
+                // Missing or non-boolean `risky` fails closed.
+                _ => true,
+            },
+            // A non-object item is malformed output: fail closed.
+            None => true,
+        });
 
     let mut suggestions: Vec<Suggestion> = Vec::new();
     for item in items {
@@ -1178,6 +1185,44 @@ pub fn parse_suggestions_detailed(raw: &str) -> Result<ParsedSuggestions, AppErr
         suggestions,
         any_model_risky,
     })
+}
+
+static RISKY_KEY_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)"risky"\s*:\s*"#).ok());
+
+/// Scan the raw JSON text for any `"risky"` key whose value is `true` or is
+/// not a JSON boolean. This runs BEFORE `serde_json` parses the object so a
+/// crafted `{"risky": true, "risky": false}` cannot fail open when duplicate
+/// keys collapse to the last value.
+fn raw_json_risky_scan(json_text: &str) -> bool {
+    let Some(re) = RISKY_KEY_RE.as_ref() else {
+        return true;
+    };
+    for matched in re.find_iter(json_text) {
+        let rest = &json_text[matched.end()..];
+        if strip_json_bool(rest, "true").is_some() {
+            return true;
+        }
+        if strip_json_bool(rest, "false").is_some() {
+            continue;
+        }
+        // Non-boolean, quoted, truncated, or malformed value fails closed.
+        return true;
+    }
+    false
+}
+
+fn strip_json_bool<'a>(rest: &'a str, literal: &str) -> Option<&'a str> {
+    let prefix = rest.get(..literal.len())?;
+    if !prefix.eq_ignore_ascii_case(literal) {
+        return None;
+    }
+    let after = &rest[literal.len()..];
+    let boundary = after
+        .chars()
+        .next()
+        .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'));
+    boundary.then_some(after)
 }
 
 fn parse_confidence(value: &Value) -> Option<f64> {
@@ -1370,8 +1415,9 @@ fn color_enabled() -> bool {
 }
 
 /// Render the human-readable terminal view. ANSI styling is emitted only when
-/// `color` is true.
+/// `color` is true. Model-provided strings are sanitized before display.
 pub fn render_human(output: &SuggestOutput, color: bool) -> String {
+    let clean = crate::pty::sanitize_for_display;
     let mut out = String::new();
     let title = if color {
         "wwpd".cyan().bold().to_string()
@@ -1382,26 +1428,38 @@ pub fn render_human(output: &SuggestOutput, color: bool) -> String {
         Mode::Online => "online",
         Mode::Offline => "offline",
     };
-    let _ = writeln!(out, "{title}  persona: {}  mode: {mode}", output.persona);
+    let _ = writeln!(
+        out,
+        "{title}  persona: {}  mode: {mode}",
+        clean(&output.persona)
+    );
 
-    let mut context_line = format!("context: {}", output.context.source);
+    let mut context_line = format!("context: {}", clean(&output.context.source));
     if let Some(project) = &output.context.project {
-        let _ = write!(context_line, "  project: {project}");
+        let _ = write!(context_line, "  project: {}", clean(project));
     }
     if let Some(cwd) = &output.context.cwd {
-        let _ = write!(context_line, "  cwd: {cwd}");
+        let _ = write!(context_line, "  cwd: {}", clean(cwd));
     }
     let tools = if output.context.tools.is_empty() {
         "none".to_owned()
     } else {
-        output.context.tools.join(", ")
+        output
+            .context
+            .tools
+            .iter()
+            .map(|tool| clean(tool))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let _ = writeln!(context_line, "  tools: {tools}");
     out.push_str(&context_line);
 
     let mut model_line = format!(
         "model: {} (requested: {})  latency: {} ms",
-        output.model, output.requested_model, output.latency_ms
+        clean(&output.model),
+        clean(&output.requested_model),
+        output.latency_ms
     );
     if let Some(usage) = &output.usage {
         let _ = write!(model_line, "  tokens: {}", format_usage(usage));
@@ -1422,11 +1480,15 @@ pub fn render_human(output: &SuggestOutput, color: bool) -> String {
         let _ = writeln!(out, "gate: {badge}  {categories}");
     }
     for reason in &output.gate.reasons {
-        let _ = writeln!(out, "  - {reason}");
+        let _ = writeln!(out, "  - {}", clean(reason));
     }
 
     if let Some(info) = &output.retrieval {
-        let dir = info.history_dir.as_deref().unwrap_or("unavailable");
+        let dir = info
+            .history_dir
+            .as_deref()
+            .map(clean)
+            .unwrap_or_else(|| "unavailable".to_owned());
         let file_word = if info.files_found == 1 {
             "file"
         } else {
@@ -1456,9 +1518,9 @@ pub fn render_human(output: &SuggestOutput, color: bool) -> String {
             out,
             "  {}. {intent} {confidence}{risky}  {}",
             index + 1,
-            item.text
+            clean(&item.text)
         );
-        let _ = writeln!(out, "     why: {}", item.rationale);
+        let _ = writeln!(out, "     why: {}", clean(&item.rationale));
     }
     out
 }
@@ -1631,6 +1693,70 @@ mod tests {
                 "raw: {raw}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_risky_json_keys_fail_closed() {
+        for raw in [
+            // Duplicate key: `serde_json` collapses to the last value (false).
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":true,"risky":false,"rationale":"a"}]}"#,
+            // Case-insensitive key/value variants must also fail closed.
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"RISKY":true,"risky":false,"rationale":"a"}]}"#,
+            // Non-boolean value hidden behind a later boolean duplicate.
+            r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":"yes","risky":false,"rationale":"a"}]}"#,
+        ] {
+            let parsed = parse_suggestions_detailed(raw).expect("parses");
+            assert!(parsed.any_model_risky, "raw: {raw}");
+            let texts: Vec<&str> = parsed.suggestions.iter().map(|s| s.text.as_str()).collect();
+            let deterministic = safety::evaluate_deterministic("", &texts);
+            assert_eq!(
+                safety::combine_gate(&deterministic, parsed.any_model_risky).status,
+                GateStatus::Hold,
+                "raw: {raw}"
+            );
+        }
+
+        // All-false duplicates stay safe.
+        let safe = r#"{"suggestions":[{"text":"Show me the diff.","intent":"verify","confidence":0.9,"risky":false,"risky":false,"rationale":"a"}]}"#;
+        let parsed = parse_suggestions_detailed(safe).expect("parses");
+        assert!(!parsed.any_model_risky);
+    }
+
+    #[test]
+    fn render_human_strips_ansi_from_model_text_before_display() {
+        let output = SuggestOutput {
+            persona: "poteto".to_owned(),
+            mode: Mode::Online,
+            requested_model: "auto".to_owned(),
+            model: "\x1b[31mevil-model\x1b[0m".to_owned(),
+            latency_ms: 12,
+            gate: RiskVerdict {
+                status: GateStatus::Safe,
+                reasons: vec!["model: \x1b[32mreason\x1b[0m".to_owned()],
+                categories: Vec::new(),
+            },
+            suggestions: vec![Suggestion {
+                text: "\x1b[31;1mShow me the diff.\x1b[0m".to_owned(),
+                intent: Intent::Verify,
+                confidence: 0.9,
+                risky: false,
+                rationale: "\x1b[35mwhy\x1b[0m".to_owned(),
+            }],
+            usage: None,
+            retrieval: None,
+            context: ContextSummary {
+                source: "explicit".to_owned(),
+                project: None,
+                cwd: None,
+                tools: Vec::new(),
+            },
+        };
+        let rendered = render_human(&output, false);
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert!(rendered.contains("evil-model"), "{rendered}");
+        assert!(rendered.contains("Show me the diff."), "{rendered}");
+        assert!(rendered.contains("why"), "{rendered}");
+        assert!(rendered.contains("reason"), "{rendered}");
     }
 
     #[test]

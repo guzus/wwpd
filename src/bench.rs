@@ -689,7 +689,8 @@ fn compare_delta(primary: &Metrics, compare: &Metrics) -> CompareDelta {
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::pty::sanitize_for_display(text);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
@@ -786,12 +787,18 @@ pub fn render_terminal(report: &BenchReport) -> String {
     let models = if report.resolved_models.is_empty() {
         "(none)".to_owned()
     } else {
-        report.resolved_models.join(", ")
+        report
+            .resolved_models
+            .iter()
+            .map(|model| crate::pty::sanitize_for_display(model))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let _ = writeln!(
         out,
         "wwpd bench · source: {} · persona: {} · mode: {mode}",
-        report.source, report.persona
+        crate::pty::sanitize_for_display(&report.source),
+        crate::pty::sanitize_for_display(&report.persona)
     );
     let _ = writeln!(
         out,
@@ -804,7 +811,7 @@ pub fn render_terminal(report: &BenchReport) -> String {
         } else {
             String::new()
         },
-        report.requested_model
+        crate::pty::sanitize_for_display(&report.requested_model)
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -849,12 +856,17 @@ pub fn render_terminal(report: &BenchReport) -> String {
         let compare_models = if compare.resolved_models.is_empty() {
             "(none)".to_owned()
         } else {
-            compare.resolved_models.join(", ")
+            compare
+                .resolved_models
+                .iter()
+                .map(|model| crate::pty::sanitize_for_display(model))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let _ = writeln!(
             out,
             "Compare · requested model: {} · resolved: {compare_models}",
-            compare.requested_model
+            crate::pty::sanitize_for_display(&compare.requested_model)
         );
         let _ = writeln!(
             out,

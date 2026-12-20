@@ -520,6 +520,12 @@ pub fn parse_node_major(version_output: &str) -> Option<u32> {
 
 /// Run a configured command, draining stdout/stderr concurrently with bounded
 /// capture so pipe buffers cannot fill and deadlock, killing it on timeout.
+///
+/// Reader threads are joined ONLY when the child exited cleanly within the
+/// deadline. On timeout the child is killed and reaped and the timeout error
+/// is returned immediately without joining, because a descendant process that
+/// inherited the pipe write end could otherwise hold the reader threads open
+/// indefinitely.
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = command.spawn().ok()?;
     let stdout_reader = child.stdout.take().map(spawn_bounded_reader);
@@ -532,6 +538,10 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::pro
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Deliberately do NOT join the reader threads: a grandchild
+                    // may still hold the inherited pipe open.
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return None;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -539,6 +549,8 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::pro
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return None;
             }
         }
@@ -1215,6 +1227,25 @@ mod tests {
         let started = Instant::now();
         assert!(run_with_timeout(&mut slow, Duration::from_millis(120)).is_none());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_returns_immediately_when_descendant_holds_pipe() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("(sleep 5) & sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let started = Instant::now();
+        assert!(run_with_timeout(&mut command, Duration::from_millis(150)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "run_with_timeout hung on reader join: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

@@ -214,7 +214,7 @@ fn collect_hits(
 
 /// Whether `ch` is an invisible Unicode format, zero-width, or bidi control
 /// character that can split tokens or spoof text visually.
-fn is_invisible_format_char(ch: char) -> bool {
+pub(crate) fn is_invisible_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{200B}'..='\u{200F}'
@@ -492,7 +492,7 @@ fn add_external_rules(rules: &mut Vec<Rule>) {
         c,
         "message to other people",
         &format!(
-            r#"(?i)\b(message|messages|messaging|messaged|notify|notifies|notifying|notified|email|emails|emailing|emailed|e-mail|dm|dms|dming|dmed|ping|pings|pinging|reply|replies|replying|replied|respond|responds|responding|responded|text|texts|texting|whatsapp|slack|telegram|discord|tweet|broadcast|broadcasting|blast|blasting)\b[^{{}}\[\]"\n]{{0,30}}\b(to|on|in|via|at|@)?\s*(the\s+|a\s+|an\s+|my\s+|our\s+|all\s+)?{message_recipients}\b"#
+            r#"(?i)\b(message|messages|messaging|messaged|notify|notifies|notifying|notified|email|emails|emailing|emailed|e-mail|dm|dms|dming|dmed|ping|pings|pinging|reply|replies|replying|replied|respond|responds|responding|responded|text|texts|texting|whatsapp|slack|telegram|discord|tweet|broadcast|broadcasting|blast|blasting)\b[^{{}}\[\]:\n]{{0,30}}\b(to|on|in|via|at|@)?\s*(the\s+|a\s+|an\s+|my\s+|our\s+|all\s+)?{message_recipients}\b"#
         ),
     ));
     rules.push(compile_rule(
@@ -865,6 +865,33 @@ mod tests {
             assert!(
                 validate_injectable_prompt(bad).is_err(),
                 "should reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_prose_triggers_external_side_effect_but_json_does_not() {
+        let prose = r#"Email "Update" to the customer"#;
+        assert_hold_both(prose, RiskCategory::ExternalSideEffect);
+
+        for json in [
+            r#"{"message":{"role":"user"}}"#,
+            r#"{"message":{"role":"user","content":"hi"}}"#,
+            r#"{"role":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+        ] {
+            let verdict = context_gate(json);
+            assert_eq!(
+                verdict.status,
+                GateStatus::Safe,
+                "JSON metadata false-positived {json}: {:?}",
+                verdict.reasons
+            );
+            let candidate = candidate_gate(json);
+            assert_eq!(
+                candidate.status,
+                GateStatus::Safe,
+                "JSON candidate false-positived {json}: {:?}",
+                candidate.reasons
             );
         }
     }

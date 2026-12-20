@@ -130,6 +130,7 @@ fn intent_badge(intent: suggest::Intent, color: bool) -> String {
 
 /// Render the live dashboard panel. ANSI styling is emitted only when `color`.
 pub fn render_dashboard(output: &SuggestOutput, session: &Path, color: bool) -> String {
+    let clean = crate::pty::sanitize_for_display;
     let mut out = String::new();
     let title = paint("wwpd watch", "\x1b[36;1m", color);
     let mode = match output.mode {
@@ -139,22 +140,30 @@ pub fn render_dashboard(output: &SuggestOutput, session: &Path, color: bool) -> 
     let _ = writeln!(
         out,
         "┌─ {title} · persona: {} · mode: {mode}",
-        output.persona
+        clean(&output.persona)
     );
-    let _ = writeln!(out, "│ session: {}", session.display());
+    let _ = writeln!(out, "│ session: {}", clean(&session.display().to_string()));
     if let Some(project) = &output.context.project {
-        let _ = writeln!(out, "│ project: {project}");
+        let _ = writeln!(out, "│ project: {}", clean(project));
     }
     let tools = if output.context.tools.is_empty() {
         "none".to_owned()
     } else {
-        output.context.tools.join(", ")
+        output
+            .context
+            .tools
+            .iter()
+            .map(|tool| clean(tool))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let _ = writeln!(out, "│ tools: {tools}");
     let _ = writeln!(
         out,
         "│ model: {} (requested: {}) · latency: {} ms",
-        output.model, output.requested_model, output.latency_ms
+        clean(&output.model),
+        clean(&output.requested_model),
+        output.latency_ms
     );
     let badge = gate_badge(output.gate.status, color);
     if output.gate.categories.is_empty() {
@@ -170,7 +179,7 @@ pub fn render_dashboard(output: &SuggestOutput, session: &Path, color: bool) -> 
         let _ = writeln!(out, "│ gate: {badge}  {categories}");
     }
     for reason in &output.gate.reasons {
-        let _ = writeln!(out, "│   - {reason}");
+        let _ = writeln!(out, "│   - {}", clean(reason));
     }
     if let Some(info) = &output.retrieval {
         let _ = writeln!(
@@ -192,9 +201,9 @@ pub fn render_dashboard(output: &SuggestOutput, session: &Path, color: bool) -> 
             out,
             "│ {}. {intent} {confidence}{risky}  {}",
             index + 1,
-            suggestion.text
+            clean(&suggestion.text)
         );
-        let _ = writeln!(out, "│    why: {}", suggestion.rationale);
+        let _ = writeln!(out, "│    why: {}", clean(&suggestion.rationale));
     }
     out.push_str("└─ [1/2/3] copy · [p] persona · [r] refresh · [q] quit\n");
     out
