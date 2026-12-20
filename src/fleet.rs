@@ -59,12 +59,59 @@ pub fn sanitize_session_name(raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
+/// Pick a free tmux session name when `base` already exists (e.g. `wwpd-fleet-2`, `wwpd-fleet-3`).
+pub fn pick_unique_session_name(base: &str, existing: &[String]) -> String {
+    if !existing.iter().any(|s| s == base) {
+        return base.to_owned();
+    }
+    let mut n: usize = 2;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|s| s == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn list_tmux_sessions() -> Vec<String> {
+    let Ok(out) = Command::new("tmux")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 /// Build the deterministic `tmux` layout plan for one or more persona slots
 /// plus the live `wwpd feed` communication timeline pane.
 pub fn build_fleet_plan(
     args: &FleetArgs,
     wwpd_bin: &Path,
     default_workdir: &Path,
+) -> Result<FleetPlan, AppError> {
+    build_fleet_plan_with_config(
+        args,
+        wwpd_bin,
+        default_workdir,
+        env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+    )
+}
+
+fn build_fleet_plan_with_config(
+    args: &FleetArgs,
+    wwpd_bin: &Path,
+    default_workdir: &Path,
+    claude_config_dir: Option<&str>,
 ) -> Result<FleetPlan, AppError> {
     let session_name = sanitize_session_name(&args.session_name)?;
     let personas: Vec<String> = args
@@ -134,8 +181,12 @@ pub fn build_fleet_plan(
     let mut tmux_commands: Vec<Vec<String>> = Vec::new();
 
     for (idx, slot) in slots.iter().enumerate() {
+        let env_prefix = match claude_config_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => format!("CLAUDE_CONFIG_DIR={} ", shell_quote(dir)),
+            None => String::new(),
+        };
         let mut run_cmd = format!(
-            "{bin} run --persona {} --model {} --base-url {} --auto-delay-ms {} --max-auto-turns {} --log-file {}",
+            "{env_prefix}{bin} run --persona {} --model {} --base-url {} --auto-delay-ms {} --max-auto-turns {} --log-file {}",
             shell_quote(&slot.persona),
             shell_quote(&args.model),
             shell_quote(&args.base_url),
@@ -243,7 +294,30 @@ pub fn build_fleet_plan(
 pub fn run_fleet(args: &FleetArgs) -> Result<(), AppError> {
     let wwpd_bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("wwpd"));
     let default_workdir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let plan = build_fleet_plan(args, &wwpd_bin, &default_workdir)?;
+
+    let mut effective_args = args.clone();
+    let requested_name = sanitize_session_name(&args.session_name)?;
+    if !args.dry_run {
+        let existing = list_tmux_sessions();
+        if existing.iter().any(|s| s == &requested_name) {
+            if args.replace {
+                let status = Command::new("tmux")
+                    .args(["kill-session", "-t", &requested_name])
+                    .status()
+                    .map_err(|err| AppError::io("failed to replace existing tmux session", err))?;
+                if !status.success() {
+                    return Err(AppError::io(
+                        format!("could not kill existing tmux session `{requested_name}`"),
+                        std::io::Error::other("tmux kill-session failed"),
+                    ));
+                }
+            } else {
+                effective_args.session_name = pick_unique_session_name(&requested_name, &existing);
+            }
+        }
+    }
+
+    let plan = build_fleet_plan(&effective_args, &wwpd_bin, &default_workdir)?;
 
     if args.dry_run {
         let mut out = format!(
@@ -327,6 +401,7 @@ mod tests {
         FleetArgs {
             personas: personas.to_owned(),
             session_name: "wwpd-demo".to_owned(),
+            replace: false,
             workdirs: Vec::new(),
             log_dir: Some(PathBuf::from("/tmp/wwpd-test-logs")),
             auto: true,
@@ -395,5 +470,44 @@ mod tests {
 
         let bad_persona = sample_args("poteto,does-not-exist");
         assert!(build_fleet_plan(&bad_persona, Path::new("wwpd"), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn unique_session_name_auto_suffixes_when_already_taken() {
+        assert_eq!(
+            pick_unique_session_name("wwpd-fleet", &["other".to_owned()]),
+            "wwpd-fleet"
+        );
+        assert_eq!(
+            pick_unique_session_name("wwpd-fleet", &["wwpd-fleet".to_owned()]),
+            "wwpd-fleet-2"
+        );
+        assert_eq!(
+            pick_unique_session_name(
+                "wwpd-fleet",
+                &[
+                    "wwpd-fleet".to_owned(),
+                    "wwpd-fleet-2".to_owned(),
+                    "wwpd-fleet-3".to_owned(),
+                ]
+            ),
+            "wwpd-fleet-4"
+        );
+    }
+
+    #[test]
+    fn forwards_claude_config_dir_into_tmux_pane_commands() {
+        let plan = build_fleet_plan_with_config(
+            &sample_args("poteto"),
+            Path::new("/usr/local/bin/wwpd"),
+            Path::new("/work/game"),
+            Some("/Users/dev/.claude-nexus-wwpd"),
+        )
+        .expect("plan");
+        let pane_cmd = plan.tmux_commands[0].last().unwrap();
+        assert!(
+            pane_cmd.starts_with("CLAUDE_CONFIG_DIR='/Users/dev/.claude-nexus-wwpd' "),
+            "unexpected pane cmd: {pane_cmd}"
+        );
     }
 }

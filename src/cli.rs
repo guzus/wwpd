@@ -390,9 +390,13 @@ pub struct FleetArgs {
     #[arg(long, value_name = "LIST", default_value = "poteto,xqc")]
     pub personas: String,
 
-    /// tmux session name to create
+    /// tmux session name to create (auto-suffixed if already in use unless --replace)
     #[arg(long, value_name = "NAME", default_value = "wwpd-fleet")]
     pub session_name: String,
+
+    /// Kill and recreate an existing tmux session with the same name instead of auto-suffixing
+    #[arg(long)]
+    pub replace: bool,
 
     /// Optional working directories for each slot (repeatable; defaults to current dir)
     #[arg(long = "workdir", value_name = "DIR", value_hint = ValueHint::DirPath)]
