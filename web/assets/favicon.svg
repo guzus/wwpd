@@ -1,1 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0B1220"/><path d="M13 21l8 23 11-17 11 17 8-23" fill="none" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="53" cy="52" r="5.5" fill="#10B981"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-labelledby="wwpd-c">
+  <title id="wwpd-c">wwpd — Poteto + Autopilot Monogram</title>
+  <rect width="64" height="64" rx="15" fill="#0B1220"/>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="2"/>
+  <path fill="#FFFFFF" d="M10 13L21 19V35L32 24L40 32L21 51L10 45Z"/>
+  <path fill="#FFFFFF" d="M35 43L43 35V29L54 23V45L43 51Z"/>
+  <path fill="#10B981" d="M43 19L54 13V25L43 31Z"/>
+</svg>
