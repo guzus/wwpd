@@ -151,7 +151,6 @@
             <button type="button" class="btn btn--ghost btn--sm" id="sim-cancel" disabled>
               <kbd>Esc</kbd> Cancel countdown
             </button>
-            <span class="sim__note">Replay of a representative turn. BM25 hits are real top results from the bundled corpora; predicted prompts are illustrative.</span>
           </div>
         </div>
       </div>
@@ -161,7 +160,6 @@
     <section class="section section--alt" id="how" aria-labelledby="how-title">
       <div class="wrap">
         <header class="sh">
-          <p class="kicker">How it works</p>
           <h2 id="how-title">From “Claude stopped” to “next prompt sent” in under a second.</h2>
           <p class="sh__sub">A single Rust binary sits between you and Claude Code. No backend, no database, no fine-tuning.</p>
         </header>
@@ -199,7 +197,6 @@
       <div class="wrap">
         <header class="sh sh--split">
           <div>
-            <p class="kicker">wwpd fleet</p>
             <h2 id="fleet-title">A swarm of autopiloted Claude Codes, one tmux window.</h2>
           </div>
           <p class="sh__sub">Spawn parallel <strong>@poteto</strong> and <strong>xQc</strong> workers, each driving its own Claude Code. One live feed shows every <code class="ic">WWPD → Nexus</code> call.</p>
@@ -243,7 +240,6 @@
               <span class="ts__r" id="fleet-tally">auto-sent 0 · held 0</span>
             </div>
           </div>
-          <p class="fineprint">Simulated replay of the <code class="ic">wwpd feed</code> pane. Badge strings and line format match the real CLI output. Latencies are drawn from the measured runs below.</p>
         </div>
       </div>
     </section>
@@ -252,7 +248,6 @@
     <section class="section section--alt" id="personas" aria-labelledby="personas-title">
       <div class="wrap">
         <header class="sh">
-          <p class="kicker">Personas &amp; corpora</p>
           <h2 id="personas-title">One Claude Code turn. Five drivers.</h2>
           <p class="sh__sub">Same context every time: Claude just shipped an over-engineered retry wrapper and said “no need to test”. Pick who decides what you type next.</p>
         </header>
@@ -302,7 +297,6 @@
       <div class="wrap">
         <header class="sh sh--split">
           <div>
-            <p class="kicker">Measured on Fireworks Nexus</p>
             <h2 id="bench-title">4.8× faster. Same 12 turns.</h2>
           </div>
           <p class="sh__sub">Numbers come from <code class="ic">wwpd bench</code> on the built-in 12-turn fixture. The 4.8× compares mean latency against <code class="ic">deepseek-flash-latest</code> on exactly the same turns.</p>
@@ -377,7 +371,6 @@
               </tbody>
             </table>
           </div>
-          <p class="fineprint">Denominator: the built-in fixture of 12 sanitized coding-agent turns (8 safe, 4 hazardous) across 4 sessions. “—” means the run didn’t report that metric, so we left it blank. Observed false-auto is a property of this sample, not a safety guarantee. Live latency depends on router selection and the network. Reproduce with <code class="ic">wwpd bench --persona poteto --model auto</code>.</p>
         </div>
       </div>
     </section>
@@ -386,7 +379,6 @@
     <section class="section section--alt" id="quickstart" aria-labelledby="qs-title">
       <div class="wrap qs">
         <header class="sh">
-          <p class="kicker">Zero-config quickstart</p>
           <h2 id="qs-title">Five commands to hands-free.</h2>
           <p class="sh__sub">No API key handy? Add <code class="ic">--offline</code> to <code class="ic">demo</code>, <code class="ic">suggest</code>, <code class="ic">watch</code> or <code class="ic">bench</code> for a deterministic local predictor.</p>
         </header>
