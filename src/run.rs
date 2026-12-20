@@ -1062,6 +1062,110 @@ fn bracketed_paste_payload(text: &str) -> String {
     format!("\x1b[200~{sanitized}\x1b[201~")
 }
 
+/// Generate a valid RFC-4122 UUIDv4 string without extra crate dependencies.
+fn generate_uuid_v4() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let mut bytes = [0u8; 16];
+    let got_urandom = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !got_urandom {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+        let mixed = nanos ^ (pid.rotate_left(48)) ^ (seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        bytes = mixed.to_be_bytes();
+    }
+    // RFC-4122 version 4 and variant 10xx
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+/// If launching interactive `claude` without an explicit transcript or
+/// session-resume flag, attach `--session-id <uuid>` so this `wwpd run`
+/// instance binds deterministically to its own `<uuid>.jsonl` transcript even
+/// when multiple `wwpd fleet` agents share the same working directory.
+fn maybe_attach_claude_session_id(
+    command: &[String],
+    has_explicit_session: bool,
+) -> (Vec<String>, Option<String>) {
+    if has_explicit_session {
+        return (command.to_vec(), None);
+    }
+    let Some(program) = command.first() else {
+        return (command.to_vec(), None);
+    };
+    let is_claude = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("claude"));
+    if !is_claude {
+        return (command.to_vec(), None);
+    }
+    let has_conflicting_flag = command[1..].iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--session-id"
+                | "--resume"
+                | "-r"
+                | "--continue"
+                | "-c"
+                | "--fork-session"
+                | "-p"
+                | "--print"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-v"
+        ) || arg.starts_with("--session-id=")
+            || arg.starts_with("--resume=")
+    });
+    if has_conflicting_flag {
+        return (command.to_vec(), None);
+    }
+    let uuid = generate_uuid_v4();
+    let mut updated = command.to_vec();
+    updated.push("--session-id".to_owned());
+    updated.push(uuid.clone());
+    (updated, Some(uuid))
+}
+
+/// Locate the JSONL transcript matching an explicit Claude `--session-id`.
+fn find_session_by_id(history_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let expected = format!("{session_id}.jsonl");
+    transcript::session_files(history_dir)
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == expected)
+        })
+}
+
 /// Find all main-session transcripts modified at or after `since` whose
 /// recorded working directory matches `cwd` (directly or via the Claude
 /// project directory encoding).
@@ -1572,6 +1676,8 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     let launch_cwd = std::env::current_dir().ok();
     let explicit_session = args.session.clone();
     let mut session_path = explicit_session.clone();
+    let (command, bound_session_id) =
+        maybe_attach_claude_session_id(&command, explicit_session.is_some());
 
     let size = pty::current_pty_size();
     let SpawnedPty {
@@ -1672,7 +1778,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
     let mut child_exit_code: Option<i32> = None;
     let mut freshness = FreshnessSpec {
         session_path: session_path.clone(),
-        explicit_session: explicit_session.is_some(),
+        explicit_session: explicit_session.is_some() || bound_session_id.is_some(),
         history_dir: history_dir.clone(),
         launch_time,
         launch_cwd: launch_cwd.clone(),
@@ -1691,21 +1797,27 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
             }
             last_output_at = Some(now);
             pty_output_dirty = true;
-            let chunk_text = String::from_utf8_lossy(&chunk);
-            if !pty::strip_ansi(&chunk_text).trim().is_empty() {
-                let stale = state.on_substantive_output();
-                // Drop any in-flight prediction so it can never arm a
-                // countdown after new child output arrived.
-                pending = None;
-                execute_actions(
-                    stale,
-                    &mut state,
-                    writer.as_mut(),
-                    &mut out,
-                    &mut log_file,
-                    color,
-                    Some(&freshness),
-                );
+            // When bound to a Claude Code JSONL transcript, the JSONL file
+            // (and synchronous `verify_fresh_before_inject`) is authoritative.
+            // Ignore post-turn TUI redraws (ghost prompts, status-bar ticks)
+            // so they do not kill in-flight predictions or 2s countdowns.
+            if session_path.is_none() && bound_session_id.is_none() {
+                let chunk_text = String::from_utf8_lossy(&chunk);
+                if !pty::strip_ansi(&chunk_text).trim().is_empty() {
+                    let stale = state.on_substantive_output();
+                    // Drop any in-flight prediction so it can never arm a
+                    // countdown after new child output arrived.
+                    pending = None;
+                    execute_actions(
+                        stale,
+                        &mut state,
+                        writer.as_mut(),
+                        &mut out,
+                        &mut log_file,
+                        color,
+                        Some(&freshness),
+                    );
+                }
             }
         }
 
@@ -1828,31 +1940,42 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
         if now >= next_session_poll {
             next_session_poll = now + SESSION_POLL;
 
-            match poll_session_discovery(
-                explicit_session.is_some(),
-                session_binding_ambiguous,
-                session_path.as_deref(),
-                history_dir.as_deref(),
-                launch_time,
-                launch_cwd.as_deref(),
-            ) {
-                SessionPollOutcome::Unchanged => {}
-                SessionPollOutcome::Bind(path) => {
-                    session_path = Some(path);
-                    freshness.session_path = session_path.clone();
+            if let Some(expected_id) = bound_session_id.as_deref() {
+                if session_path.is_none() {
+                    if let Some(dir) = history_dir.as_deref() {
+                        if let Some(path) = find_session_by_id(dir, expected_id) {
+                            session_path = Some(path);
+                            freshness.session_path = session_path.clone();
+                        }
+                    }
                 }
-                SessionPollOutcome::Ambiguous => {
-                    session_binding_ambiguous = true;
-                    let actions = state.on_ambiguous_sessions();
-                    execute_actions(
-                        actions,
-                        &mut state,
-                        writer.as_mut(),
-                        &mut out,
-                        &mut log_file,
-                        color,
-                        Some(&freshness),
-                    );
+            } else {
+                match poll_session_discovery(
+                    explicit_session.is_some(),
+                    session_binding_ambiguous,
+                    session_path.as_deref(),
+                    history_dir.as_deref(),
+                    launch_time,
+                    launch_cwd.as_deref(),
+                ) {
+                    SessionPollOutcome::Unchanged => {}
+                    SessionPollOutcome::Bind(path) => {
+                        session_path = Some(path);
+                        freshness.session_path = session_path.clone();
+                    }
+                    SessionPollOutcome::Ambiguous => {
+                        session_binding_ambiguous = true;
+                        let actions = state.on_ambiguous_sessions();
+                        execute_actions(
+                            actions,
+                            &mut state,
+                            writer.as_mut(),
+                            &mut out,
+                            &mut log_file,
+                            color,
+                            Some(&freshness),
+                        );
+                    }
                 }
             }
 
@@ -1861,8 +1984,31 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                     if let Ok(parsed) = transcript::parse_transcript_file(path) {
                         if let Some((turn_index, turn)) = parsed.current_turn() {
                             let turn_hash = turn_context_hash(turn);
+                            let completed =
+                                turn_completed(path) && !turn.assistant_text.trim().is_empty();
+                            let context_changed =
+                                current_context_hash.is_some_and(|prev| prev != turn_hash);
                             current_context_hash = Some(turn_hash);
-                            if turn_completed(path) && !turn.assistant_text.trim().is_empty() {
+                            if !completed || context_changed {
+                                // Transcript moved on (new user turn or active tool call);
+                                // cancel any stale in-flight prediction or countdown.
+                                if pending.is_some()
+                                    || matches!(state.phase(), Phase::ReadySafe { .. })
+                                {
+                                    pending = None;
+                                    let stale = state.on_substantive_output();
+                                    execute_actions(
+                                        stale,
+                                        &mut state,
+                                        writer.as_mut(),
+                                        &mut out,
+                                        &mut log_file,
+                                        color,
+                                        Some(&freshness),
+                                    );
+                                }
+                            }
+                            if completed {
                                 if let Some(context) =
                                     suggest::context_from_transcript_turn(path, &parsed, turn_index)
                                 {
@@ -1897,7 +2043,7 @@ pub fn run_run(args: &RunArgs) -> Result<(), AppError> {
                             }
                         }
                     }
-                } else if can_start_prediction(&state) {
+                } else if bound_session_id.is_none() && can_start_prediction(&state) {
                     let idle = Duration::from_millis(args.idle_ms);
                     let settled = pty_output_dirty
                         && last_output_at
@@ -3068,5 +3214,55 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn attaches_valid_uuid_v4_for_claude_and_skips_conflicts_or_other_bins() {
+        let (cmd, sid) = maybe_attach_claude_session_id(&["claude".to_owned()], false);
+        let uuid = sid.expect("uuid attached");
+        assert_eq!(cmd, vec!["claude", "--session-id", uuid.as_str()]);
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(&uuid[14..15], "4");
+        assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+
+        let (_, sid_path) =
+            maybe_attach_claude_session_id(&["/usr/local/bin/claude".to_owned()], false);
+        assert!(sid_path.is_some());
+
+        let (cmd_resume, sid_resume) = maybe_attach_claude_session_id(
+            &["claude".to_owned(), "--resume".to_owned(), "abc".to_owned()],
+            false,
+        );
+        assert!(sid_resume.is_none());
+        assert_eq!(cmd_resume.len(), 3);
+
+        let (_, sid_explicit) = maybe_attach_claude_session_id(&["claude".to_owned()], true);
+        assert!(sid_explicit.is_none());
+
+        let (_, sid_sh) = maybe_attach_claude_session_id(
+            &["/bin/sh".to_owned(), "-c".to_owned(), "sleep 1".to_owned()],
+            false,
+        );
+        assert!(sid_sh.is_none());
+    }
+
+    #[test]
+    fn find_session_by_id_isolates_concurrent_sessions_in_same_project() {
+        let dir = crate::testutil::TempDir::new("session-by-id");
+        let project = dir.path().join("-Users-dev-game");
+        std::fs::create_dir_all(&project).expect("project dir");
+        let target = project.join("11111111-1111-4111-8111-111111111111.jsonl");
+        let other = project.join("22222222-2222-4222-8222-222222222222.jsonl");
+        std::fs::write(&target, "{}\n").expect("write target");
+        std::fs::write(&other, "{}\n").expect("write other");
+
+        assert_eq!(
+            find_session_by_id(dir.path(), "11111111-1111-4111-8111-111111111111"),
+            Some(target)
+        );
+        assert_eq!(
+            find_session_by_id(dir.path(), "33333333-3333-4333-8333-333333333333"),
+            None
+        );
     }
 }

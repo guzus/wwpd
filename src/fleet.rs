@@ -345,6 +345,26 @@ pub fn run_fleet(args: &FleetArgs) -> Result<(), AppError> {
     }
 
     ensure_log_dir(&plan.log_dir)?;
+    // Reset per-slot audit logs for this fresh fleet session so the live feed
+    // pane shows only this run's WWPD -> Nexus communication history.
+    for slot in &plan.slots {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&slot.log_path).map_err(|err| {
+            AppError::io(
+                format!(
+                    "could not initialize log file `{}`",
+                    slot.log_path.display()
+                ),
+                err,
+            )
+        })?;
+    }
 
     for cmd in &plan.tmux_commands {
         let status = Command::new("tmux")
